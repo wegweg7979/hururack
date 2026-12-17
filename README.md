@@ -74,9 +74,9 @@ hururack-gui --status
 
 - **Add bar**: scanned stereo LADSPA catalog (ComboBox) + `add`.
 - **Slot cards**: `#n`, label, plugin name; `edit` (starts hurusat-gui /
-  flexeq-gui / speechfit-gui when that plugin is in the rack; hurusat and
-  flexeq edits go live through their shared mmap, speechfit-gui writes the
-  slot's controls + reloads the rack), `↑`/`↓` reorder, `remove`; one slider per LADSPA control, with
+  flexeq-gui / speechfit-gui / huruverb-gui when that plugin is in the rack;
+  hurusat, flexeq and huruverb edits go live through their shared mmap,
+  speechfit-gui writes the slot's controls + reloads the rack), `↑`/`↓` reorder, `remove`; one slider per LADSPA control, with
   log or integer handling from the range hints and text readout.
 - **Footer**: `chain: on/off` button (runs `hururack-ctl on|off` asynchronously,
   polls `status` every 3 s), `apply (restart)` when a generic control was
@@ -100,7 +100,7 @@ hururack-gui --status
   refuses while an individual sink chain exists; refuses an empty rack;
   `--no-restart`; unknown option.
 - `bin/chain-check`: private PipeWire host (own runtime dir) with the emitted
-  4-node chain `hurusat_sat -> flexeq_eq -> speechfit_stereo -> amp_stereo`:
+  5-node chain `hurusat_sat -> flexeq_eq -> speechfit_stereo -> huruverb_reverb -> amp_stereo`:
   every control accepted (incl. speechfit's 19 controls up to port 22
   "Sample Rate"), descriptors and port names mapped (including amp_stereo's
   interleaved "Input (Left)/(Right)" and Gain control), graph logs all six

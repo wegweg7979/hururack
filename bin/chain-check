@@ -16,11 +16,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Build a 4-slot rack state in the scratch dir and emit the chain config:
-# hurusat_sat -> flexeq_eq -> speechfit_stereo -> amp_stereo.
+# Build a 5-slot rack state in the scratch dir and emit the chain config:
+# hurusat_sat -> flexeq_eq -> speechfit_stereo -> huruverb_reverb -> amp_stereo.
 export HURURACK_RACK="$run/rack.conf"
 "$root/hururack" init >/dev/null
 "$root/hururack" add speechfit_stereo >/dev/null
+"$root/hururack" add huruverb_reverb >/dev/null
 "$root/hururack" add amp_stereo >/dev/null
 "$root/hururack" --emit-conf > "$run/rack-emitted.conf"
 
@@ -65,6 +66,7 @@ for want in "using port 0 ('Input L') as input 0" \
             "using port 4 ('Bypass') as control 0" \
             "using port 4 ('Highpass Hz') as control 0" \
             "using port 22 ('Sample Rate') as control 18" \
+            "using port 4 ('Bypass') as control 0" \
             "using port 1 ('Input (Left)') as input 0" \
             "using port 3 ('Input (Right)') as input 1" \
             "using port 2 ('Output (Left)') as output 0" \
@@ -72,20 +74,22 @@ for want in "using port 0 ('Input L') as input 0" \
     grep -qF "$want" "$run/pw.log" && ok "host mapped: $want" || bad "missing port mapping: $want"
 done
 
-# The graph linked the nodes in rack order (s0 hurusat -> s1 flexeq -> s2 speechfit -> s3 amp).
+# The graph linked the nodes in rack order (s0 hurusat -> s1 flexeq -> s2 speechfit -> s3 huruverb -> s4 amp).
 for want in "linking s0:Output L -> s1:Input L" \
             "linking s0:Output R -> s1:Input R" \
             "linking s1:Output L -> s2:Input L" \
             "linking s1:Output R -> s2:Input R" \
-            "linking s2:Output L -> s3:Input (Left)" \
-            "linking s2:Output R -> s3:Input (Right)"; do
+            "linking s2:Output L -> s3:Input L" \
+            "linking s2:Output R -> s3:Input R" \
+            "linking s3:Output L -> s4:Input (Left)" \
+            "linking s3:Output R -> s4:Input (Right)"; do
     grep -qF "$want" "$run/pw.log" && ok "graph link: $want" || bad "missing graph link: $want"
 done
 
 n_in=$(grep -c "using port 0 ('Input L') as input 0" "$run/pw.log" || true)
 n_out=$(grep -c "using port 3 ('Output R') as output 1" "$run/pw.log" || true)
-[ "$n_in" = 3 ] && ok "the three L-R plugins mapped in (3 nodes)" || bad "expected 3 'Input L as input 0' lines, got $n_in"
-[ "$n_out" = 3 ] && ok "the three L-R plugins mapped out (3 nodes)" || bad "expected 3 'Output R as output 1' lines, got $n_out"
+[ "$n_in" = 4 ] && ok "the four L-R plugins mapped in (4 nodes)" || bad "expected 4 'Input L as input 0' lines, got $n_in"
+[ "$n_out" = 4 ] && ok "the four L-R plugins mapped out (4 nodes)" || bad "expected 4 'Output R as output 1' lines, got $n_out"
 
 # Only the bare-daemon 'Host is down' error is tolerated.
 errs=$(grep -E '^\[E\]' "$run/pw.log" | grep -v "can't connect: Host is down" || true)
@@ -96,5 +100,5 @@ else
     ok "no unexpected host errors (only the bare-daemon connect line)"
 fi
 
-[ "$fail" = 0 ] && echo "        a 4-node rack chain (hurusat -> flexeq -> speechfit -> amp) loads, links and maps in a real PipeWire host"
+[ "$fail" = 0 ] && echo "        a 5-node rack chain (hurusat -> flexeq -> speechfit -> huruverb -> amp) loads, links and maps in a real PipeWire host"
 exit $fail
