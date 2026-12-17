@@ -1,0 +1,127 @@
+#!/bin/sh
+# bin/ctl-check - hururack-ctl + hururack CLI behaviour with HURURACK_CTL_DRYRUN=1
+# (config/state written for real in a throwaway tree, session commands printed).
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+fail=0
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+REAL_HOME="${HOME:-/var/home/dan}"
+export HOME="$tmp/home"
+export XDG_CONFIG_HOME="$tmp/config"
+export XDG_STATE_HOME="$tmp/state"
+export HURURACK_CTL_DRYRUN=1
+export HURURACK_CTL_TARGET=dryrun.sink
+export LADSPA_PATH="$REAL_HOME/.local/lib/ladspa"
+unset HURURACK_RACK || true
+mkdir -p "$HOME/.local/bin"
+cp "$root/bin/hururack-ctl" "$HOME/.local/bin/hururack-ctl"
+cp "$root/hururack" "$HOME/.local/bin/hururack"
+ctl="$HOME/.local/bin/hururack-ctl"
+conf="$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/90-hururack-sink.conf"
+
+ok()  { echo "PASS  $*"; }
+bad() { echo "FAIL  $*"; fail=1; }
+expect() { # expect <pattern> <text> <message>
+    echo "$2" | grep -q -- "$1" && ok "$3" || { bad "$3 (got: $2)"; }
+}
+reject() { # reject <pattern> <text> <message>
+    echo "$2" | grep -q -- "$1" && bad "$3" || ok "$3"
+}
+
+# --- init seeds the default rack ---
+out=$("$ctl" init 2>&1) || bad "init failed: $out"
+[ -f "$XDG_CONFIG_HOME/hururack/rack.conf" ] || bad "init wrote no rack.conf"
+expect 'hurusat_sat' "$out" "init seeds hurusat_sat"
+expect 'flexeq_eq' "$out" "init seeds flexeq_eq"
+
+# --- scan/availability ---
+out=$("$ctl" available 2>&1) || bad "available failed: $out"
+expect 'hurusat_sat' "$out" "available lists hurusat_sat"
+expect 'amp_stereo' "$out" "available lists a system LADSPA plugin (amp_stereo)"
+
+# --- add while chain off: state only, no restart ---
+out=$("$ctl" add amp_stereo 2>&1) || bad "add amp_stereo failed: $out"
+expect 'added slot 2' "$out" "add amp_stereo appends slot 2"
+expect 'stored; enable the chain with' "$out" "add without a chain only stores state"
+reject 'restarting PipeWire' "$out" "add without a chain does not restart PipeWire"
+
+# --- on writes a 3-node linked chain and routes ---
+out=$("$ctl" on 2>&1) || bad "on failed: $out"
+expect 'reset-failed pipewire.service' "$out" "restart flushes the systemd start-limit counter"
+expect 'node.target  = "dryrun.sink"' "$(cat "$conf")" "config attaches playback to the target sink"
+expect 'label  = hurusat_sat' "$(cat "$conf")" "slot 0 is hurusat_sat"
+expect 'label  = flexeq_eq' "$(cat "$conf")" "slot 1 is flexeq_eq"
+expect 'label  = amp_stereo' "$(cat "$conf")" "slot 2 is amp_stereo"
+expect 'output = "s0:Output L" input = "s1:Input L"' "$(cat "$conf")" "link s0 L -> s1 L"
+expect 'output = "s1:Output R" input = "s2:Input (Right)"' "$(cat "$conf")" "link s1 R -> s2 R (generic port names)"
+expect 'inputs  = \[ "s0:Input L" "s0:Input R" \]' "$(cat "$conf")" "graph input enters slot 0"
+expect 'outputs = \[ "s2:Output (Left)" "s2:Output (Right)" \]' "$(cat "$conf")" "graph output leaves slot 2 (generic port names)"
+expect 'media.class      = "Audio/Sink"' "$(cat "$conf")" "capture side is an Audio/Sink"
+
+# --- describe / set while live rewrites and restarts ---
+desc=$("$HOME/.local/bin/hururack" --describe 2 2>&1) || bad "hururack --describe 2 failed: $desc"
+expect 'Gain' "$desc" "describe shows a generic plugin's control and name"
+out=$("$ctl" set 2 0 0.5 2>&1) || bad "set failed: $out"
+expect 'restarting PipeWire' "$out" "set on a live chain restarts to apply"
+expect '0 = 0.5' "$(cat "$conf")" "set writes the control value into the config"
+out=$("$ctl" set 2 0 0 2>&1) || bad "set 0 failed: $out"
+expect '0 = 0' "$(cat "$conf")" "set back to 0 is written to the config"
+
+# --- move + remove rewrite the chain ---
+out=$("$ctl" move 2 up 2>&1) || bad "move up failed: $out"
+expect 'restarting PipeWire' "$out" "move on a live chain restarts to apply"
+# now order: hurusat, amp, flexeq -> slot 1 is amp, slot 2 flexeq
+expect 'output = "s1:Output (Left)" input = "s2:Input L"' "$(cat "$conf")" "after move, slot 1 (amp) links to slot 2 (flexeq)"
+out=$("$ctl" remove 0 2>&1) || bad "remove 0 failed: $out"
+expect 'restarting PipeWire' "$out" "remove on a live chain restarts to apply"
+[ "$(grep -c 'label  =' "$conf")" = 2 ] && ok "remove drops the node from the config (2 left)" || bad "config still has $(grep -c 'label  =' "$conf") nodes"
+expect 'inputs  = \[ "s0:Input (Left)" "s0:Input (Right)" \]' "$(cat "$conf")" "graph input re-attaches to the new first slot"
+
+# --- reload / use / unuse / off ---
+out=$("$ctl" reload 2>&1) || bad "reload failed: $out"
+expect 'restarting PipeWire' "$out" "reload rewrites and restarts"
+out=$("$ctl" use 2>&1) || bad "use failed: $out"
+expect 'dry-run: wpctl set-default' "$out" "use routes the default sink (dry-run)"
+out=$("$ctl" unuse 2>&1) || bad "unuse failed: $out"
+expect 'default sink -> dryrun.sink' "$out" "unuse restores the hardware sink (dry-run)"
+out=$("$ctl" off 2>&1) || bad "off failed: $out"
+[ -f "$conf" ] && bad "off left the config behind"
+[ -f "$conf" ] || ok "off removes the config"
+
+# --- other individual chains block 'on' ---
+mkdir -p "$(dirname "$conf")"
+echo "# dummy" > "$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/90-hurusat-sink.conf"
+if "$ctl" on >/dev/null 2>&1; then
+    bad "on started with an individual hurusat chain config present"
+else
+    ok "on refuses while 90-hurusat-sink.conf is present"
+fi
+rm -f "$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/90-hurusat-sink.conf"
+
+# --- --no-restart and unknown option ---
+out=$("$ctl" on --no-restart 2>&1) || bad "on --no-restart failed: $out"
+echo "$out" | grep -q 'restarting PipeWire' && bad "--no-restart restarted the session"
+[ -f "$conf" ] && ok "--no-restart writes the config and leaves the session alone"
+if "$ctl" on --bogus >/dev/null 2>&1; then bad "an unknown option was accepted"; else ok "an unknown option is rejected"; fi
+"$ctl" off >/dev/null 2>&1 || true
+
+# --- empty rack is refused on 'on' ---
+export HURURACK_RACK="$tmp/empty.conf"
+: > "$HURURACK_RACK"
+if "$ctl" on >/dev/null 2>&1; then
+    bad "on succeeded with an empty rack"
+else
+    ok "on refuses an empty rack"
+fi
+unset HURURACK_RACK
+
+# --- status reports state ---
+out=$("$ctl" status 2>&1) || bad "status failed: $out"
+expect 'slots:    ' "$out" "status reports the slots"
+expect 'conf:     (none)' "$out" "status reports the config as absent after off"
+
+[ "$fail" = 0 ] && echo "all ctl checks passed"
+exit $fail

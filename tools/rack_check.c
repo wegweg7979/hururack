@@ -1,0 +1,177 @@
+/* rack_check.c - scanner, state round-trip and emitter checks for hururack. */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "hururack_emit.h"
+#include "hururack_scan.h"
+#include "hururack_state.h"
+
+static int fails, checks;
+static void check(int cond, const char *what)
+{
+    ++checks;
+    printf("%s  %s\n", cond ? "ok  " : "FAIL", what);
+    if (!cond) fails++;
+}
+
+static long slurp(FILE *f, char *buf, size_t n)
+{
+    fflush(f);
+    rewind(f);
+    size_t got = fread(buf, 1, n - 1, f);
+    buf[got] = 0;
+    return (long)got;
+}
+
+/* Start a fresh capture in the same tmpfile (rewind alone leaves the old tail). */
+static void reset_file(FILE *f)
+{
+    fflush(f);
+    if (ftruncate(fileno(f), 0) != 0) { /* best effort */ }
+    rewind(f);
+}
+
+int main(void)
+{
+    HrCatalog cat;
+    char err[256] = "";
+    check(hr_scan_catalog(&cat, err, sizeof(err)) == 0 && cat.count > 0,
+          "catalog scans the LADSPA directories");
+    printf("     %d stereo labels found\n", cat.count);
+
+    int has_hs = hr_catalog_find(&cat, "hurusat_sat");
+    int has_eq = hr_catalog_find(&cat, "flexeq_eq");
+    check(has_hs >= 0, "catalog lists hurusat_sat (from ~/.local/lib/ladspa)");
+    check(has_eq >= 0, "catalog lists flexeq_eq");
+    /* sorted by label */
+    int sorted = 1;
+    for (int i = 1; i < cat.count; ++i)
+        if (strcasecmp(cat.item[i - 1].label, cat.item[i].label) > 0) sorted = 0;
+    check(sorted, "catalog is sorted by label");
+    /* every catalog entry is stereo and carries port names */
+    int stereo_ok = 1;
+    for (int i = 0; i < cat.count; ++i) {
+        const HrPlugin *p = &cat.item[i];
+        if (!p->stereo || p->n_in != 2 || p->n_out != 2 || !p->in_names[0][0] ||
+            !p->out_names[0][0])
+            stereo_ok = 0;
+    }
+    check(stereo_ok, "every catalog entry is 2-in/2-out with port names");
+    if (has_hs >= 0) {
+        const HrPlugin *p = &cat.item[has_hs];
+        check(!strcmp(p->in_names[0], "Input L") && !strcmp(p->in_names[1], "Input R") &&
+              !strcmp(p->out_names[0], "Output L") &&
+              !strcmp(p->out_names[1], "Output R"),
+              "hurusat port names are Input/Output L/R");
+        check(p->n_ctrl == 1 && !strcmp(p->ctrl[0].name, "Bypass") &&
+              hr_ctrl_default(&p->ctrl[0], 48000) == 0.0f,
+              "hurusat has one Bypass control, default 0");
+    }
+
+    /* ---- state round-trip in a scratch state file ---- */
+    char dir[] = "/tmp/hrackXXXXXX";
+    if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/rack.conf", dir);
+    setenv("HURURACK_RACK", path, 1);
+
+    HrRack r;
+    hr_rack_load(&r);
+    check(r.count == 0, "missing state file loads as an empty rack");
+    check(hr_rack_add(&r, &cat.item[has_hs], 48000) == 0, "add hurusat slot");
+    check(hr_rack_add(&r, &cat.item[has_eq], 48000) == 1, "add flexeq slot");
+    check(hr_rack_save(&r) == 0, "save rack state");
+
+    HrRack r2;
+    hr_rack_load(&r2);
+    check(r2.count == 2 && !strcmp(r2.slot[0].label, "hurusat_sat") &&
+          !strcmp(r2.slot[1].label, "flexeq_eq"),
+          "reload keeps the two slots in order");
+    check(!strcmp(r2.slot[0].plugin, cat.item[has_hs].plugin) &&
+          !strcmp(r2.slot[1].plugin, cat.item[has_eq].plugin),
+          "reload keeps the plugin paths");
+    check(r2.slot[0].n_ctrl == 1 && r2.slot[0].ctrl_val[0] == 0.0f,
+          "slot stored its default control value");
+
+    check(hr_rack_set(&r2, 1, 0, 1.0f) == 0, "set flexeq Bypass = 1");
+    hr_rack_save(&r2);
+    HrRack r3;
+    hr_rack_load(&r3);
+    check(r3.slot[1].n_ctrl == 1 && fabsf(r3.slot[1].ctrl_val[0] - 1.0f) < 1e-6f,
+          "set value round-trips through the state file");
+
+    /* move down swaps 0 and 1, move up restores */
+    check(hr_rack_move(&r3, 0, +1) == 0 && !strcmp(r3.slot[0].label, "flexeq_eq") &&
+          !strcmp(r3.slot[1].label, "hurusat_sat"),
+          "move down swaps slot 0 and 1");
+    check(hr_rack_move(&r3, 0, -1) != 0, "move up from slot 0 is refused");
+    check(hr_rack_move(&r3, 1, -1) == 0 && !strcmp(r3.slot[0].label, "hurusat_sat"),
+          "move up swaps back");
+    check(hr_rack_move(&r3, 1, +1) != 0, "move down from the last slot is refused");
+
+    /* ---- emitter ---- */
+    char *out = (char *)malloc(65536);
+    FILE *f = tmpfile();
+    reset_file(f);
+    check(hr_emit_conf(f, &r3, "hw.sink", err, sizeof(err)) == 0,
+          "emit-conf renders a two-slot chain");
+    slurp(f, out, 65536);
+    check(strstr(out, "plugin = \"") && strstr(out, "/hurusat.so\"") &&
+          strstr(out, "label  = hurusat_sat") && strstr(out, "label  = flexeq_eq"),
+          "emit names both plugins and labels");
+    check(strstr(out, "name   = s0") && strstr(out, "name   = s1"),
+          "emit names the nodes s0/s1");
+    check(strstr(out, "output = \"s0:Output L\" input = \"s1:Input L\"") &&
+          strstr(out, "output = \"s0:Output R\" input = \"s1:Input R\""),
+          "emit links s0 L/R outputs into s1 L/R inputs");
+    check(strstr(out, "inputs  = [ \"s0:Input L\" \"s0:Input R\" ]") &&
+          strstr(out, "outputs = [ \"s1:Output L\" \"s1:Output R\" ]"),
+          "graph inputs are slot 0 in, outputs are the last slot out");
+    check(strstr(out, "control = {") && strstr(out, "0 = 0"),
+          "emit writes control blocks from state/defaults");
+    check(strstr(out, "node.name        = \"rack.sink\"") &&
+          strstr(out, "media.class      = \"Audio/Sink\"") &&
+          strstr(out, "node.target  = \"hw.sink\"") &&
+          strstr(out, "flags = [ nofail ]"),
+          "emit produces the rack sink + playback target + nofail");
+    check(strstr(out, "0 = 1") != NULL, "emit writes the slot's stored control value (Bypass 1)");
+
+    /* single slot: no links section */
+    HrRack one;
+    one.count = 1;
+    one.slot[0] = r.slot[0];
+    reset_file(f);
+    check(hr_emit_conf(f, &one, NULL, err, sizeof(err)) == 0, "emit renders a one-slot chain");
+    slurp(f, out, 65536);
+    check(!strstr(out, "links =") && strstr(out, "inputs  = [ \"s0:Input L\"") &&
+          strstr(out, "outputs = [ \"s0:Output L\" \"s0:Output R\" ]"),
+          "one-slot chain has no links and s0 in/out");
+    check(!strstr(out, "node.target"), "no target means no node.target line");
+
+    /* empty rack is rejected */
+    HrRack empty;
+    memset(&empty, 0, sizeof(empty));
+    check(hr_emit_conf(f, &empty, "hw.sink", err, sizeof(err)) != 0 &&
+          strstr(err, "empty") != NULL,
+          "empty rack is refused with a clear message");
+
+    /* missing plugin is rejected */
+    HrRack broken;
+    broken.count = 1;
+    snprintf(broken.slot[0].plugin, sizeof(broken.slot[0].plugin), "%s/nope.so", dir);
+    snprintf(broken.slot[0].label, sizeof(broken.slot[0].label), "nope");
+    check(hr_emit_conf(f, &broken, "hw.sink", err, sizeof(err)) != 0 &&
+          strstr(err, "slot 0") != NULL,
+          "a missing plugin fails emission naming the slot");
+
+    fclose(f);
+    free(out);
+    char rm[600];
+    snprintf(rm, sizeof(rm), "rm -rf '%s'", dir);
+    if (system(rm) != 0) { /* best effort */ }
+    printf("\n%d checks, %d failures\n", checks, fails);
+    return fails ? 1 : 0;
+}

@@ -1,0 +1,4 @@
+build/
+hururack
+tools/rack_check
+*.o

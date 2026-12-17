@@ -1,0 +1,381 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import QtQuick.Window
+
+ApplicationWindow {
+    id: win
+    width: 940
+    height: 700
+    minimumWidth: 760
+    minimumHeight: 480
+    visible: true
+    title: "hururack — " + rack.slotCount + " slot" + (rack.slotCount === 1 ? "" : "s")
+    color: theme.background
+
+    function fmtVal(c) {
+        if (c.isInt) return Math.round(c.value).toString()
+        const span = c.hi - c.lo
+        return span >= 100 ? c.value.toFixed(0) : c.value.toFixed(2)
+    }
+
+    ColumnLayout {
+        anchors.fill: parent
+        spacing: 0
+
+        // ---------------- header ----------------
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.preferredHeight: 52
+            color: theme.darkerBackground
+            border.color: theme.lighterBackground
+            border.width: 1
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 14
+                anchors.rightMargin: 12
+                spacing: 10
+                Text {
+                    text: "hururack"
+                    font.family: theme.pixelFontFamily
+                    font.pixelSize: 20
+                    color: theme.accent
+                }
+                Text {
+                    text: "system audio → rack.sink → slots in order → hardware sink"
+                    font.family: theme.fontFamily
+                    font.pixelSize: 11
+                    color: theme.muted
+                }
+                Item { Layout.fillWidth: true }
+                Text {
+                    text: rack.slotCount + " / 16 slots"
+                    font.family: "monospace"
+                    font.pixelSize: 11
+                    color: theme.muted
+                }
+            }
+        }
+
+        // ---------------- add bar ----------------
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.preferredHeight: 50
+            color: theme.background
+            border.color: theme.lighterBackground
+            border.width: 1
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 12
+                anchors.rightMargin: 12
+                spacing: 8
+                Text {
+                    text: "add plugin"
+                    font.family: theme.fontFamily
+                    font.pixelSize: 11
+                    color: theme.muted
+                }
+                ComboBox {
+                    id: addPicker
+                    objectName: "addPicker"
+                    Layout.preferredWidth: 420
+                    Layout.preferredHeight: 28
+                    model: rack.available
+                    textRole: "label"
+                    font.family: theme.fontFamily
+                    font.pixelSize: 12
+                    background: Rectangle {
+                        color: theme.lighterBackground
+                        radius: 3
+                        border.color: theme.muted
+                    }
+                    contentItem: Text {
+                        leftPadding: 8
+                        verticalAlignment: Text.AlignVCenter
+                        text: addPicker.displayText
+                        font.family: theme.fontFamily
+                        font.pixelSize: 12
+                        color: theme.brightForeground
+                        elide: Text.ElideRight
+                    }
+                    popup: Popup {
+                        y: addPicker.height
+                        width: addPicker.width
+                        padding: 1
+                        background: Rectangle { color: theme.darkBackground; border.color: theme.muted }
+                        contentItem: ListView {
+                            implicitHeight: Math.min(360, contentHeight)
+                            clip: true
+                            model: addPicker.delegateModel
+                            currentIndex: addPicker.highlightedIndex
+                            ScrollIndicator.vertical: ScrollIndicator {}
+                        }
+                    }
+                }
+                Rectangle {
+                    objectName: "addButton"
+                    width: 62; height: 28; radius: 3
+                    color: theme.accent
+                    opacity: rack.available.length > 0 ? 1 : 0.4
+                    Text {
+                        anchors.centerIn: parent
+                        text: "add"
+                        font.family: theme.fontFamily
+                        font.pixelSize: 12
+                        color: theme.darkBackground
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            if (addPicker.currentIndex < 0 || addPicker.currentIndex >= rack.available.length) return
+                            const a = rack.available[addPicker.currentIndex]
+                            rack.addPlugin(a.label, a.plugin)
+                        }
+                    }
+                }
+                Text {
+                    text: "↑ ↓ reorder · generic controls work on any LADSPA slot"
+                    font.family: theme.fontFamily
+                    font.pixelSize: 11
+                    color: theme.muted
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
+                }
+            }
+        }
+
+        // ---------------- slot list ----------------
+        ListView {
+            id: slotList
+            objectName: "slotList"
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            Layout.margins: 8
+            spacing: 8
+            clip: true
+            model: rack.slotList
+
+            delegate: Rectangle {
+                id: slotCard
+                width: slotList.width
+                height: 46 + ctlFlow.height
+                radius: 4
+                color: theme.darkBackground
+                border.color: theme.lighterBackground
+                border.width: 1
+
+                property var slotData: modelData
+                property var slotIndex: modelData.index
+
+                RowLayout {
+                    id: slotHeader
+                    x: 10; y: 8
+                    width: parent.width - 20
+                    height: 30
+                    spacing: 8
+
+                    Text {
+                        text: "#" + (slotCard.slotIndex + 1)
+                        font.family: "monospace"
+                        font.pixelSize: 13
+                        color: theme.accent
+                    }
+                    Text {
+                        text: slotCard.slotData.label
+                        font.family: theme.fontFamily
+                        font.pixelSize: 13
+                        color: theme.brightForeground
+                    }
+                    Text {
+                        text: slotCard.slotData.name
+                        font.family: theme.fontFamily
+                        font.pixelSize: 11
+                        color: theme.muted
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
+                    }
+                    Rectangle {
+                        visible: slotCard.slotData.editor !== ""
+                        width: 66; height: 24; radius: 3
+                        color: theme.lighterBackground
+                        border.color: theme.muted
+                        Text {
+                            anchors.centerIn: parent
+                            text: "edit"
+                            font.family: theme.fontFamily
+                            font.pixelSize: 11
+                            color: theme.foreground
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: rack.openEditor(slotCard.slotIndex)
+                        }
+                    }
+                    Rectangle {
+                        objectName: "up_" + slotCard.slotIndex
+                        width: 26; height: 24; radius: 3
+                        color: theme.lighterBackground
+                        opacity: slotCard.slotIndex > 0 ? 1 : 0.35
+                        Text { anchors.centerIn: parent; text: "↑"
+                               font.family: theme.fontFamily; font.pixelSize: 12; color: theme.foreground }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: rack.moveSlot(slotCard.slotIndex, -1)
+                        }
+                    }
+                    Rectangle {
+                        objectName: "down_" + slotCard.slotIndex
+                        width: 26; height: 24; radius: 3
+                        color: theme.lighterBackground
+                        opacity: slotCard.slotIndex < rack.slotCount - 1 ? 1 : 0.35
+                        Text { anchors.centerIn: parent; text: "↓"
+                               font.family: theme.fontFamily; font.pixelSize: 12; color: theme.foreground }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: rack.moveSlot(slotCard.slotIndex, 1)
+                        }
+                    }
+                    Rectangle {
+                        objectName: "remove_" + slotCard.slotIndex
+                        width: 62; height: 24; radius: 3
+                        color: "transparent"
+                        border.color: theme.red
+                        Text { anchors.centerIn: parent; text: "remove"
+                               font.family: theme.fontFamily; font.pixelSize: 11; color: theme.red }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: rack.removeSlot(slotCard.slotIndex)
+                        }
+                    }
+                }
+
+                Flow {
+                    id: ctlFlow
+                    x: 10; y: 42
+                    width: parent.width - 20
+                    spacing: 14
+
+                    Repeater {
+                        model: slotCard.slotData.controls
+                        delegate: RowLayout {
+                            width: 290
+                            height: 40
+                            spacing: 4
+
+                            property var ctrl: modelData
+                            readonly property real frac: ctrl.isLog
+                                ? Math.log(Math.max(ctrl.value, ctrl.lo) / ctrl.lo) / Math.log(ctrl.hi / ctrl.lo)
+                                : Math.max(0, Math.min(1, (ctrl.value - ctrl.lo) / (ctrl.hi - ctrl.lo)))
+
+                            Text {
+                                Layout.preferredWidth: 92
+                                text: ctrl.name
+                                elide: Text.ElideRight
+                                font.family: theme.fontFamily
+                                font.pixelSize: 11
+                                color: theme.foreground
+                            }
+                            Slider {
+                                objectName: "ctrl_" + slotCard.slotIndex + "_" + ctrl.index
+                                Layout.preferredWidth: 122
+                                from: 0
+                                to: 1
+                                stepSize: ctrl.isInt ? 1 / Math.max(1, ctrl.hi - ctrl.lo) : 0.001
+                                value: frac
+                                onMoved: {
+                                    let v = ctrl.isLog
+                                        ? ctrl.lo * Math.pow(ctrl.hi / ctrl.lo, value)
+                                        : ctrl.lo + value * (ctrl.hi - ctrl.lo)
+                                    if (ctrl.isInt) v = Math.round(v)
+                                    rack.setControl(slotCard.slotIndex, ctrl.index, v)
+                                }
+                            }
+                            Text {
+                                Layout.preferredWidth: 52
+                                text: win.fmtVal(ctrl)
+                                font.family: "monospace"
+                                font.pixelSize: 11
+                                color: theme.brightForeground
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---------------- footer ----------------
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.preferredHeight: 36
+            color: theme.darkerBackground
+            border.color: theme.lighterBackground
+            border.width: 1
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 12
+                anchors.rightMargin: 12
+                spacing: 12
+
+                Rectangle {
+                    id: chainButton
+                    objectName: "chainButton"
+                    width: 96; height: 24; radius: 3
+                    color: rack.chainOn ? theme.accent : theme.lighterBackground
+                    opacity: rack.chainBusy ? 0.6 : 1
+                    Text {
+                        anchors.centerIn: parent
+                        text: "chain: " + (rack.chainBusy ? "…" : (rack.chainOn ? "on" : "off"))
+                        font.family: theme.fontFamily
+                        font.pixelSize: 11
+                        color: rack.chainOn ? theme.darkBackground : theme.foreground
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: rack.toggleChain()
+                    }
+                }
+                Rectangle {
+                    objectName: "applyButton"
+                    visible: rack.dirty
+                    width: 118; height: 24; radius: 3
+                    color: theme.yellow
+                    Text {
+                        anchors.centerIn: parent
+                        text: "apply (restart)"
+                        font.family: theme.fontFamily
+                        font.pixelSize: 11
+                        color: theme.darkBackground
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: rack.apply()
+                    }
+                }
+                Text {
+                    text: rack.chainOn ? "● chain live (rack.sink)" : "○ chain idle"
+                    font.family: theme.fontFamily
+                    font.pixelSize: 11
+                    color: rack.chainOn ? theme.green : theme.muted
+                }
+                Item { Layout.fillWidth: true }
+                Text {
+                    text: rack.status !== ""
+                        ? rack.status
+                        : "add LADSPA plugins above · chain on sinks system audio through the rack"
+                    elide: Text.ElideRight
+                    font.family: theme.fontFamily
+                    font.pixelSize: 11
+                    color: theme.muted
+                    Layout.maximumWidth: 520
+                }
+            }
+        }
+    }
+}

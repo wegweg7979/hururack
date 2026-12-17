@@ -1,0 +1,176 @@
+// Model tests: state edits through the rack model, catalog availability, demo
+// mode not touching state, and the chain on/off path with a fake hururack-ctl.
+#include <QtTest>
+
+#include <QDir>
+#include <QFile>
+#include <QProcess>
+#include <QTemporaryDir>
+
+#include "rackmodel.h"
+
+class GuiTests : public QObject
+{
+    Q_OBJECT
+private slots:
+    void init();
+    void cleanup();
+
+    void catalogAndAdd();
+    void editMoveRemove();
+    void demoDoesNotWriteState();
+    void chainToggleDryRun();
+
+private:
+    QTemporaryDir *m_tmp = nullptr;
+};
+
+void GuiTests::init()
+{
+    m_tmp = new QTemporaryDir;
+    qputenv("XDG_CONFIG_HOME", (m_tmp->path() + "/config").toUtf8());
+    qputenv("XDG_RUNTIME_DIR", m_tmp->path().toUtf8());
+    qputenv("HURURACK_RACK", (m_tmp->path() + "/config/hururack/rack.conf").toUtf8());
+    qunsetenv("HURUSAT_SHARED");
+}
+
+void GuiTests::cleanup()
+{
+    delete m_tmp;
+    m_tmp = nullptr;
+}
+
+static QVariantMap findAvail(const QVariantList &list, const QString &label)
+{
+    for (const QVariant &v : list) {
+        const QVariantMap m = v.toMap();
+        if (m.value("label").toString() == label) return m;
+    }
+    return {};
+}
+
+void GuiTests::catalogAndAdd()
+{
+    RackModel rack;
+    const QVariantMap hs = findAvail(rack.available(), QStringLiteral("hurusat_sat"));
+    const QVariantMap eq = findAvail(rack.available(), QStringLiteral("flexeq_eq"));
+    QVERIFY2(!hs.isEmpty(), "hurusat_sat missing from the scanned catalog");
+    QVERIFY2(!eq.isEmpty(), "flexeq_eq missing from the scanned catalog");
+    QCOMPARE(rack.slotCount(), 0);
+
+    rack.addPlugin(hs.value("label").toString(), hs.value("plugin").toString());
+    QCOMPARE(rack.slotCount(), 1);
+    QCOMPARE(rack.slotList()[0].toMap().value("label").toString(), QStringLiteral("hurusat_sat"));
+    QCOMPARE(rack.slotList()[0].toMap().value("editor").toString(), QStringLiteral("hurusat-gui"));
+    const QVariantList ctrls = rack.slotList()[0].toMap().value("controls").toList();
+    QCOMPARE(ctrls.size(), 1);
+    QCOMPARE(ctrls[0].toMap().value("name").toString(), QStringLiteral("Bypass"));
+
+    rack.addPlugin(eq.value("label").toString(), eq.value("plugin").toString());
+    QCOMPARE(rack.slotCount(), 2);
+    QCOMPARE(rack.slotList()[1].toMap().value("editor").toString(), QStringLiteral("flexeq-gui"));
+}
+
+void GuiTests::editMoveRemove()
+{
+    RackModel rack;
+    const QVariantMap hs = findAvail(rack.available(), QStringLiteral("hurusat_sat"));
+    const QVariantMap eq = findAvail(rack.available(), QStringLiteral("flexeq_eq"));
+    const QVariantMap amp = findAvail(rack.available(), QStringLiteral("amp_stereo"));
+    QVERIFY(!hs.isEmpty());
+    QVERIFY(!amp.isEmpty());
+    rack.addPlugin(hs.value("label").toString(), hs.value("plugin").toString());
+    rack.addPlugin(amp.value("label").toString(), amp.value("plugin").toString());
+
+    // generic plugin controls are exposed with a usable range
+    const QVariantMap ampSlot = rack.slotList()[1].toMap();
+    const QVariantList ampCtrls = ampSlot.value("controls").toList();
+    QCOMPARE(ampCtrls.size(), 1);
+    QCOMPARE(ampCtrls[0].toMap().value("name").toString(), QStringLiteral("Gain"));
+    QVERIFY(ampCtrls[0].toMap().value("hi").toDouble() >
+            ampCtrls[0].toMap().value("lo").toDouble());
+
+    rack.setControl(1, 0, 0.5);
+    QCOMPARE(rack.slotList()[1].toMap().value("controls").toList()[0].toMap()
+                 .value("value").toDouble(), 0.5);
+    QVERIFY(!rack.dirty()); // chain off: nothing pending
+
+    // state file must hold the value so the CLI/GUI agree
+    QFile f(qgetenv("HURURACK_RACK"));
+    QVERIFY(f.open(QIODevice::ReadOnly));
+    const QByteArray text = f.readAll();
+    QVERIFY(text.contains("control = 0 0.5"));
+    f.close();
+
+    rack.moveSlot(0, 1);
+    QCOMPARE(rack.slotList()[0].toMap().value("label").toString(), QStringLiteral("amp_stereo"));
+    QCOMPARE(rack.slotList()[1].toMap().value("label").toString(), QStringLiteral("hurusat_sat"));
+    rack.moveSlot(0, -1); // refused at the top, stays put
+    QCOMPARE(rack.slotList()[0].toMap().value("label").toString(), QStringLiteral("amp_stereo"));
+
+    rack.removeSlot(0);
+    QCOMPARE(rack.slotCount(), 1);
+    QCOMPARE(rack.slotList()[0].toMap().value("label").toString(), QStringLiteral("hurusat_sat"));
+}
+
+void GuiTests::demoDoesNotWriteState()
+{
+    QFile::remove(qgetenv("HURURACK_RACK"));
+    {
+        RackModel rack;
+        rack.demoSeed();
+        QCOMPARE(rack.slotCount(), 3);
+        QCOMPARE(rack.slotList()[0].toMap().value("label").toString(), QStringLiteral("hurusat_sat"));
+        QCOMPARE(rack.slotList()[1].toMap().value("label").toString(), QStringLiteral("flexeq_eq"));
+        QVERIFY(rack.chainOn());
+    }
+    QVERIFY2(!QFile::exists(qgetenv("HURURACK_RACK")),
+             "demo mode must not write the rack state file");
+}
+
+void GuiTests::chainToggleDryRun()
+{
+    const QByteArray oldPath = qgetenv("PATH");
+    const QString bin = m_tmp->path() + "/bin";
+    QVERIFY(QDir().mkpath(bin));
+    const QString ctl = bin + "/hururack-ctl";
+    QFile s(ctl);
+    QVERIFY(s.open(QIODevice::WriteOnly));
+    s.write("#!/bin/sh\n"
+            "conf=\"$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/90-hururack-sink.conf\"\n"
+            "case \"$1\" in\n"
+            "  status) if [ -f \"$conf\" ]; then echo \"conf:     $conf\"; else echo \"conf:     (none)\"; fi ;;\n"
+            "  on) mkdir -p \"$(dirname \"$conf\")\"; echo x > \"$conf\"; echo \"hururack chain enabled\" ;;\n"
+            "  off) rm -f \"$conf\"; echo \"removed hururack config\" ;;\n"
+            "  reload) echo \"rewrote chain\" ;;\n"
+            "esac\n");
+    s.close();
+    s.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    qputenv("PATH", (bin + ":" + QString::fromLocal8Bit(oldPath)).toUtf8());
+
+    RackModel rack;
+    const QVariantMap hs = findAvail(rack.available(), QStringLiteral("hurusat_sat"));
+    rack.addPlugin(hs.value("label").toString(), hs.value("plugin").toString());
+    QTRY_VERIFY_WITH_TIMEOUT(!rack.chainOn(), 2000);
+    QVERIFY(!rack.chainBusy());
+
+    rack.toggleChain();
+    QTRY_VERIFY_WITH_TIMEOUT(rack.chainOn() && !rack.chainBusy(), 3000);
+    QVERIFY(rack.status().contains(QStringLiteral("hururack chain enabled")));
+
+    // control edit while live marks dirty; apply reloads and clears it
+    rack.setControl(0, 0, 1.0);
+    QVERIFY(rack.dirty());
+    rack.apply();
+    QTRY_VERIFY_WITH_TIMEOUT(!rack.dirty() && !rack.chainBusy(), 3000);
+    QVERIFY(rack.status().contains(QStringLiteral("rewrote chain")));
+
+    rack.toggleChain();
+    QTRY_VERIFY_WITH_TIMEOUT(!rack.chainOn() && !rack.chainBusy(), 3000);
+    QVERIFY(rack.status().contains(QStringLiteral("removed hururack config")));
+
+    qputenv("PATH", oldPath);
+}
+
+QTEST_MAIN(GuiTests)
+#include "gui_tests.moc"

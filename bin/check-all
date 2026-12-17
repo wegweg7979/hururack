@@ -1,0 +1,14 @@
+#!/bin/sh
+# C-side verification for hururack: build, scanner/state/emitter checks, ctl
+# dry run, and the emitted 3-node chain against a private PipeWire host.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+make -j"$(nproc)" >/dev/null
+echo "== scanner / state / emitter"
+./tools/rack_check
+echo "== hururack-ctl dry run + CLI"
+bash bin/ctl-check
+echo "== rack chain against a private PipeWire host"
+bash bin/chain-check
+echo "all C-side checks passed"

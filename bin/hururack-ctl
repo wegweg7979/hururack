@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+# hururack-ctl - manage the hururack PipeWire chain (one virtual sink whose
+# filter graph is the rack slots in order: s0 -> s1 -> ...).
+#
+#   hururack-ctl on [--target NAME] [--no-restart]
+#   hururack-ctl off
+#   hururack-ctl use | unuse         # route (or stop routing) the default sink
+#   hururack-ctl retarget [--target NAME]
+#   hururack-ctl reload              # rewrite config + restart (after state edits)
+#   hururack-ctl status
+#   hururack-ctl init | list | available
+#   hururack-ctl add LABEL [--plugin PATH]
+#   hururack-ctl remove N
+#   hururack-ctl move N up|down
+#   hururack-ctl set N CTRL VALUE
+#
+# Structural edits (add/remove/move) and generic control sets rewrite the chain
+# config and restart PipeWire when the chain is installed: the filter graph is
+# static in the config, so that is the only way to change the node list. Our
+# own plugins (hurusat/flexeq) keep their live controls in their own shared
+# mmap files, so editing presets in their windows needs no restart.
+#
+# HURURACK_CTL_DRYRUN=1 prints the session commands instead of running them.
+set -uo pipefail
+
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/pipewire/pipewire.conf.d"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/hururack"
+CONF="$CONF_DIR/90-hururack-sink.conf"
+BIN="$HOME/.local/bin/hururack"
+DRYRUN="${HURURACK_CTL_DRYRUN:-0}"
+mkdir -p "$STATE_DIR"
+
+die() { echo "hururack-ctl: $*" >&2; exit 1; }
+need() { [ -x "$1" ] || die "missing $1 (run 'make install' first)"; }
+
+session_cmd() {
+    if [ "$DRYRUN" = 1 ]; then
+        echo "dry-run: $*"
+        return 0
+    fi
+    "$@"
+}
+
+# systemd rations starts per unit (StartLimitBurst=5 in 10 s, manual starts
+# included): flush the counter before every restart and keep a cadence floor.
+RESTART_UNITS="pipewire.service pipewire-pulse.service wireplumber.service"
+RESTART_GAP_MS=2100
+
+wait_for_restart_slot() {
+    local stamp="$STATE_DIR/restart.stamp" now last gap need
+    now=$(date +%s%N)
+    last=$(cat "$stamp" 2>/dev/null || echo 0)
+    case "$last" in ''|*[!0-9]*) last=0 ;; esac
+    if [ "$last" -gt 0 ]; then
+        gap=$(( (now - last) / 1000000 ))
+        if [ "$gap" -lt "$RESTART_GAP_MS" ]; then
+            need=$(( RESTART_GAP_MS - gap ))
+            echo "waiting ${need} ms: two changes closer than that are a start burst"
+            [ "$DRYRUN" = 1 ] || sleep "$(printf '%d.%03d' $((need / 1000)) $((need % 1000)))"
+        fi
+    fi
+    echo "$now" > "$stamp"
+}
+
+restart_pw() {
+    echo "restarting PipeWire (audio drops for ~2 s)"
+    if [ "$DRYRUN" = 1 ]; then
+        echo "dry-run: systemctl --user reset-failed $RESTART_UNITS"
+        wait_for_restart_slot
+        echo "dry-run: systemctl --user restart $RESTART_UNITS"
+        return 0
+    fi
+    systemctl --user reset-failed $RESTART_UNITS >/dev/null 2>&1 || true
+    wait_for_restart_slot
+    if ! systemctl --user restart $RESTART_UNITS; then
+        systemctl --user reset-failed $RESTART_UNITS >/dev/null 2>&1 || true
+        systemctl --user restart $RESTART_UNITS || die "PipeWire did not restart (rc $?); check: systemctl --user status pipewire"
+    fi
+    sleep 1.5
+    for u in $RESTART_UNITS; do
+        systemctl --user is-active --quiet "$u" || die "$u is not running after the restart, so sound will not come back on its own. Fix with: systemctl --user reset-failed $RESTART_UNITS && systemctl --user restart $RESTART_UNITS"
+    done
+}
+
+hw_sink_name() {
+    if [ "$DRYRUN" = 1 ]; then
+        printf '%s' "${HURURACK_CTL_TARGET:-dryrun.sink}"
+        return 0
+    fi
+    local n
+    n=$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\(.*\)"/\1/p')
+    case "$n" in rack*|hururack*) n="" ;; esac
+    if [ -z "$n" ]; then
+        n=$(pactl list short sinks 2>/dev/null | awk '$2 !~ /^(rack|hururack)/ {print $2; exit}')
+    fi
+    printf '%s' "$n"
+}
+
+# The rack is the one sink chain: individual app sink chains would fight it for
+# the default sink.
+other_chains() {
+    local f out=""
+    for f in 90-hurusat-sink.conf 90-flexeq-sink.conf 90-speechfit-sink.conf; do
+        [ -f "$CONF_DIR/$f" ] && out="$out $f"
+    done
+    printf '%s' "${out# }"
+}
+
+write_conf() {
+    local target="$1"
+    mkdir -p "$CONF_DIR" || die "cannot create $CONF_DIR"
+    "$BIN" --emit-conf --target "$target" > "$CONF" || { rm -f "$CONF"; die "could not emit rack config (empty rack or broken slot)"; }
+    echo "$target" > "$STATE_DIR/target"
+    echo "wrote $CONF"
+}
+
+set_default_sink() {
+    if [ "$DRYRUN" = 1 ]; then
+        session_cmd wpctl set-default rack.sink
+        return 0
+    fi
+    local id
+    id=$(pactl list short sinks 2>/dev/null | awk '$2 ~ /^rack/ {print $1; exit}')
+    if [ -n "$id" ]; then
+        session_cmd wpctl set-default "$id" && echo "default sink -> rack (id $id)"
+    else
+        echo "warning: rack sink not found; audio not routed through it" >&2
+    fi
+    pactl list short sink-inputs 2>/dev/null | awk '{print $1}' | while read -r i; do
+        session_cmd pactl move-sink-input "$i" "$id" >/dev/null 2>&1 || true
+    done
+}
+
+restore_default() {
+    local n
+    if [ "$DRYRUN" = 1 ]; then
+        n=$(cat "$STATE_DIR/target" 2>/dev/null || printf '%s' "${HURURACK_CTL_TARGET:-dryrun.sink}")
+    else
+        n=$(hw_sink_name)
+    fi
+    [ -n "$n" ] || return 0
+    session_cmd wpctl set-default "$n" >/dev/null && echo "default sink -> $n"
+}
+
+# Apply the current state to a live chain: rewrite config, restart, re-route.
+apply_live() {
+    local target
+    target=$(cat "$STATE_DIR/target" 2>/dev/null || hw_sink_name)
+    [ -n "$target" ] || die "no hardware sink recorded for the chain (run: hururack-ctl retarget)"
+    write_conf "$target"
+    restart_pw
+    set_default_sink
+}
+
+cmd=${1:-status}; shift || true
+target_opt="" norestart=0
+args=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --target) target_opt="${2:-}"; shift 2 ;;
+        --no-restart) norestart=1; shift ;;
+        --plugin) args+=("--plugin" "${2:-}"); shift 2 ;;
+        -*) die "unknown option $1" ;;
+        *) args+=("$1"); shift ;;
+    esac
+done
+
+case "$cmd" in
+init)
+    need "$BIN"; "$BIN" init ;;
+list)
+    need "$BIN"; "$BIN" --list ;;
+available)
+    need "$BIN"; "$BIN" --available ;;
+add|remove|move|set)
+    need "$BIN"
+    out=$("$BIN" "$cmd" "${args[@]}" 2>&1) || die "$out"
+    echo "$out"
+    if [ -f "$CONF" ]; then
+        apply_live
+    else
+        echo "stored; enable the chain with: hururack-ctl on"
+    fi
+    ;;
+on)
+    need "$BIN"
+    others=$(other_chains)
+    if [ -n "$others" ]; then
+        die "individual sink chain config(s) present:$others — disable them first (e.g. hurusat-ctl off / flexeq-ctl off); the rack is the one sink chain"
+    fi
+    target="$target_opt"
+    if [ -z "$target" ]; then
+        target=$(hw_sink_name)
+        [ -n "$target" ] || die "no hardware sink found to attach to"
+    fi
+    write_conf "$target"
+    if [ "$norestart" = 1 ]; then
+        echo "config installed; it takes effect when PipeWire next starts"
+        echo "afterwards route audio with: hururack-ctl use"
+        exit 0
+    fi
+    restart_pw
+    set_default_sink
+    echo "hururack chain enabled (target: $target)"
+    ;;
+off)
+    rm -f "$CONF"
+    echo "removed hururack config"
+    restart_pw
+    restore_default
+    ;;
+reload)
+    need "$BIN"
+    if [ -f "$CONF" ]; then
+        apply_live
+    else
+        echo "chain not enabled; state stored — use 'hururack-ctl on'"
+    fi
+    ;;
+use)
+    if [ "$DRYRUN" != 1 ] && \
+       ! pactl list short sinks 2>/dev/null | awk '$2 ~ /^rack/ {found=1} END {exit !found}'; then
+        die "rack sink is not in the graph yet (restart PipeWire or log in again)"
+    fi
+    set_default_sink
+    ;;
+unuse)
+    restore_default
+    ;;
+retarget)
+    t="${target_opt:-$(hw_sink_name)}"
+    [ -n "$t" ] || die "no hardware sink found"
+    write_conf "$t"
+    restart_pw; set_default_sink
+    ;;
+status)
+    echo "binary:   $([ -x "$BIN" ] && echo "$BIN" || echo MISSING)"
+    echo "conf:     $([ -f "$CONF" ] && echo "$CONF" || echo '(none)')"
+    echo "target:   $(cat "$STATE_DIR/target" 2>/dev/null || echo '(unset)')"
+    echo "slots:    $([ -x "$BIN" ] && $BIN --list 2>/dev/null | tr '\n' ' ') "
+    echo "others:   $(other_chains)"
+    echo "nodes:    $(pactl list short sinks 2>/dev/null | awk '$2 ~ /^rack/ {printf "%s ", $2}')"
+    echo "default:  $(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\(.*\)"/\1/p')"
+    echo "routed:   $(case "$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\(.*\)"/\1/p')" in rack*) echo yes ;; *) echo no ;; esac)"
+    ;;
+*)
+    sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2
+    ;;
+esac

@@ -1,0 +1,93 @@
+#!/bin/sh
+# bin/chain-check - the emitted rack config against a private PipeWire host:
+# a 3-node chain (hurusat_sat -> flexeq_eq -> amp_stereo) must load, accept
+# every control, and link s0 -> s1 -> s2. Own runtime dir, no session, no audio.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+make -C "$root" hururack hururack-ctl >/dev/null 2>&1 || make -C "$root" hururack >/dev/null
+
+run=$(mktemp -d)
+pid=""
+cleanup() {
+    [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+    [ -n "$pid" ] && wait "$pid" 2>/dev/null || true
+    rm -rf "$run"
+}
+trap cleanup EXIT
+
+# Build a 3-slot rack state in the scratch dir and emit the chain config.
+export HURURACK_RACK="$run/rack.conf"
+"$root/hururack" init >/dev/null
+"$root/hururack" add amp_stereo >/dev/null
+"$root/hururack" --emit-conf > "$run/rack-emitted.conf"
+
+chain_module=$(grep -v '^#' "$run/rack-emitted.conf" \
+    | sed -n '/^context.modules = \[/,$p' | sed '1d' | sed 's/^\][[:space:]]*$//')
+
+{
+    echo 'context.properties = { core.daemon = true core.name = "rack-check" log.level = 3 }'
+    echo 'context.spa-libs = { audio.convert.* = audioconvert/libspa-audioconvert support.* = support/libspa-support }'
+    echo 'context.modules = ['
+    echo '  { name = libpipewire-module-protocol-native }'
+    echo '  { name = libpipewire-module-client-node }'
+    echo '  { name = libpipewire-module-adapter }'
+    printf '%s\n' "$chain_module"
+    echo ']'
+} > "$run/pipewire.conf"
+
+PIPEWIRE_RUNTIME_DIR="$run" XDG_RUNTIME_DIR="$run" PIPEWIRE_DEBUG=3 \
+    pipewire -c "$run/pipewire.conf" > "$run/pw.log" 2>&1 &
+pid=$!
+sleep 2
+kill "$pid" 2>/dev/null || true
+wait "$pid" 2>/dev/null || true
+pid=""
+
+fail=0
+ok()  { echo "PASS  $*"; }
+bad() { echo "FAIL  $*"; fail=1; }
+
+if grep -q "can not be set" "$run/pw.log"; then
+    bad "the host rejected control(s) from the rack config:"
+    grep "can not be set" "$run/pw.log" | sed 's/.*\] //; s/^/        /'
+else
+    ok "the host accepted every control in the rack config"
+fi
+
+# Every slot's LADSPA descriptor was loaded by the graph. amp_stereo is a
+# system plugin with a different port order (Gain is port 0, then interleaved
+# Left/Right audio) — the emitted names must still be the ones the host maps.
+for want in "using port 0 ('Input L') as input 0" \
+            "using port 4 ('Bypass') as control 0" \
+            "using port 1 ('Input (Left)') as input 0" \
+            "using port 3 ('Input (Right)') as input 1" \
+            "using port 2 ('Output (Left)') as output 0" \
+            "using port 0 ('Gain') as control 0"; do
+    grep -qF "$want" "$run/pw.log" && ok "host mapped: $want" || bad "missing port mapping: $want"
+done
+
+# The graph linked the nodes in rack order (slot 0 hurusat -> slot 1 flexeq -> slot 2 amp).
+for want in "linking s0:Output L -> s1:Input L" \
+            "linking s0:Output R -> s1:Input R" \
+            "linking s1:Output L -> s2:Input (Left)" \
+            "linking s1:Output R -> s2:Input (Right)"; do
+    grep -qF "$want" "$run/pw.log" && ok "graph link: $want" || bad "missing graph link: $want"
+done
+
+n_in=$(grep -c "using port 0 ('Input L') as input 0" "$run/pw.log" || true)
+n_out=$(grep -c "using port 3 ('Output R') as output 1" "$run/pw.log" || true)
+[ "$n_in" = 2 ] && ok "both our stereo plugins mapped in (2 nodes)" || bad "expected 2 'Input L as input 0' lines, got $n_in"
+[ "$n_out" = 2 ] && ok "both our stereo plugins mapped out (2 nodes)" || bad "expected 2 'Output R as output 1' lines, got $n_out"
+
+# Only the bare-daemon 'Host is down' error is tolerated.
+errs=$(grep -E '^\[E\]' "$run/pw.log" | grep -v "can't connect: Host is down" || true)
+if [ -n "$errs" ]; then
+    bad "unexpected host errors:"
+    printf '%s\n' "$errs" | sed 's/^/        /'
+else
+    ok "no unexpected host errors (only the bare-daemon connect line)"
+fi
+
+[ "$fail" = 0 ] && echo "        a 3-node rack chain loads, links and maps in a real PipeWire host"
+exit $fail

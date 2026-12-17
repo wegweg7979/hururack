@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=hururack
+GenericName=Audio Plugin Rack
+Comment=PipeWire audio rack: system audio through an ordered chain of LADSPA plugins
+Exec=hururack-gui
+Icon=hururack-gui
+Terminal=false
+Categories=AudioVideo;Audio;
+StartupWMClass=hururack-gui
+Keywords=rack;audio;pipewire;ladspa;chain;saturation;eq;effects;
