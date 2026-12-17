@@ -118,6 +118,27 @@ else
 fi
 unset HURURACK_RACK
 
+# --- --slot-of and multi-control set (what speechfit-gui uses) ---
+sp_rack="$tmp/speechfit-rack.conf"
+export HURURACK_RACK="$sp_rack"
+"$HOME/.local/bin/hururack" add hurusat_sat >/dev/null
+out=$("$HOME/.local/bin/hururack" add speechfit_stereo 2>&1) || bad "add speechfit_stereo failed: $out"
+idx=$("$HOME/.local/bin/hururack" --slot-of speechfit_stereo)
+[ "$idx" = 1 ] && ok "--slot-of finds speechfit_stereo at slot 1" || bad "--slot-of returned '$idx'"
+if "$HOME/.local/bin/hururack" --slot-of no_such_label >/dev/null 2>&1; then
+    bad "--slot-of succeeded for a missing label"
+else
+    ok "--slot-of exits non-zero for a missing label"
+fi
+out=$("$HOME/.local/bin/hururack" set 1 0 95 1 -3 17 -2.0 2>&1) || bad "multi set failed: $out"
+expect 'Highpass Hz = 95' "$out" "multi set reports the first control"
+expect 'Ceiling dB = -2' "$out" "multi set reports the last control"
+grep -q 'control = 0 95' "$sp_rack" || bad "multi set did not store control 0"
+grep -q 'control = 17 -2' "$sp_rack" || bad "multi set did not store control 17"
+grep -q 'control = 1 -3' "$sp_rack" || bad "multi set did not store control 1"
+ok "multi set stores every pair in one file write"
+unset HURURACK_RACK
+
 # --- status reports state ---
 out=$("$ctl" status 2>&1) || bad "status failed: $out"
 expect 'slots:    ' "$out" "status reports the slots"

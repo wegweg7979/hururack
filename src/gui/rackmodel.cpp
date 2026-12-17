@@ -71,6 +71,7 @@ QVariantMap RackModel::slotMap(int i) const
     QString editor;
     if (!strcmp(s.label, "hurusat_sat")) editor = QStringLiteral("hurusat-gui");
     else if (!strcmp(s.label, "flexeq_eq")) editor = QStringLiteral("flexeq-gui");
+    else if (!strcmp(s.label, "speechfit_stereo")) editor = QStringLiteral("speechfit-gui");
 
     HrPlugin p;
     char err[256] = "";
@@ -222,6 +223,7 @@ void RackModel::openEditor(int slot)
     QString prog;
     if (lbl == QLatin1String("hurusat_sat")) prog = QStringLiteral("hurusat-gui");
     else if (lbl == QLatin1String("flexeq_eq")) prog = QStringLiteral("flexeq-gui");
+    else if (lbl == QLatin1String("speechfit_stereo")) prog = QStringLiteral("speechfit-gui");
     if (prog.isEmpty()) {
         setStatus(QStringLiteral("%1 has no dedicated window — use its controls here").arg(lbl));
         return;

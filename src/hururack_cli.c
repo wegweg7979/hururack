@@ -28,12 +28,13 @@ static void usage(FILE *out)
         "  --emit-conf [--target NAME]   print the PipeWire filter-chain config\n"
         "  --available                   list stereo LADSPA plugins (label, name, path)\n"
         "  --list                        list rack slots in chain order\n"
+        "  --slot-of LABEL               print the slot index of LABEL (exit 1 if absent)\n"
         "  --describe N                  slot N with its controls, ranges and values\n"
         "  init                          create the default rack (hurusat + flexeq)\n"
         "  add LABEL [--plugin PATH]     append a slot with default controls\n"
         "  remove N                      remove slot N\n"
         "  move N up|down                reorder slot N\n"
-        "  set N CTRL VALUE              set a control (index or name) on slot N\n"
+        "  set N CTRL VALUE [CTRL VALUE ...]  set control(s) (index or name) on slot N\n"
         "State file: $HURURACK_RACK or $XDG_CONFIG_HOME/hururack/rack.conf\n");
 }
 
@@ -186,11 +187,15 @@ static int cmd_add(HrRack *r, const char *label, const char *plugin, int fs)
     return 0;
 }
 
-static int cmd_set(HrRack *r, int n, const char *ctrl_arg, const char *val_arg, int fs)
+static int cmd_set(HrRack *r, int n, char **args, int nargs, int fs)
 {
     if (n < 0 || n >= r->count) {
         fprintf(stderr, "hururack: no slot %d\n", n);
         return 1;
+    }
+    if (nargs < 2 || (nargs % 2) != 0) {
+        fprintf(stderr, "hururack: set needs CTRL VALUE pairs\n");
+        return 2;
     }
     HrSlot *s = &r->slot[n];
     HrPlugin p;
@@ -199,23 +204,34 @@ static int cmd_set(HrRack *r, int n, const char *ctrl_arg, const char *val_arg, 
         fprintf(stderr, "hururack: %s\n", err);
         return 1;
     }
-    int ci = find_ctrl(&p, ctrl_arg);
-    if (ci < 0) {
-        fprintf(stderr, "hururack: slot %d (%s) has no control '%s'\n", n,
-                p.label, ctrl_arg);
-        return 1;
+    for (int a = 0; a + 1 < nargs; a += 2) {
+        const char *ctrl_arg = args[a];
+        const char *val_arg = args[a + 1];
+        int ci = find_ctrl(&p, ctrl_arg);
+        if (ci < 0) {
+            fprintf(stderr, "hururack: slot %d (%s) has no control '%s'\n", n,
+                    p.label, ctrl_arg);
+            return 1;
+        }
+        float v = (float)atof(val_arg);
+        float lo, hi, def;
+        hr_ctrl_bounds(&p.ctrl[ci], fs, &lo, &hi, &def);
+        if ((p.ctrl[ci].hint & LADSPA_HINT_BOUNDED_BELOW) && v < lo) v = lo;
+        if ((p.ctrl[ci].hint & LADSPA_HINT_BOUNDED_ABOVE) && v > hi) v = hi;
+        hr_rack_set(r, n, ci, v);
     }
-    float v = (float)atof(val_arg);
-    float lo, hi, def;
-    hr_ctrl_bounds(&p.ctrl[ci], fs, &lo, &hi, &def);
-    if ((p.ctrl[ci].hint & LADSPA_HINT_BOUNDED_BELOW) && v < lo) v = lo;
-    if ((p.ctrl[ci].hint & LADSPA_HINT_BOUNDED_ABOVE) && v > hi) v = hi;
-    hr_rack_set(r, n, ci, v);
     if (hr_rack_save(r) != 0) {
         fprintf(stderr, "hururack: could not save rack state\n");
         return 1;
     }
-    printf("slot %d %s = %g\n", n, p.ctrl[ci].name, (double)v);
+    /* report the stored values */
+    for (int a = 0; a + 1 < nargs; a += 2) {
+        int ci = find_ctrl(&p, args[a]);
+        float v = 0.0f;
+        for (int k = 0; k < s->n_ctrl; ++k)
+            if (s->ctrl_idx[k] == ci) { v = s->ctrl_val[k]; break; }
+        printf("slot %d %s = %g\n", n, p.ctrl[ci].name, (double)v);
+    }
     return 0;
 }
 
@@ -230,6 +246,13 @@ int main(int argc, char **argv)
     hr_rack_load(&r);
 
     if (!strcmp(cmd, "--list")) return cmd_list(&r);
+    if (!strcmp(cmd, "--slot-of")) {
+        if (argc < 3) { usage(stderr); return 2; }
+        for (int i = 0; i < r.count; ++i) {
+            if (!strcasecmp(r.slot[i].label, argv[2])) { printf("%d\n", i); return 0; }
+        }
+        return 1;
+    }
     if (!strcmp(cmd, "init")) return cmd_init(&r);
     if (!strcmp(cmd, "--describe")) {
         if (argc < 3) { usage(stderr); return 2; }
@@ -280,7 +303,7 @@ int main(int argc, char **argv)
     }
     if (!strcmp(cmd, "set")) {
         if (argc < 5) { usage(stderr); return 2; }
-        return cmd_set(&r, atoi(argv[2]), argv[3], argv[4], 48000);
+        return cmd_set(&r, atoi(argv[2]), argv + 3, argc - 3, 48000);
     }
     fprintf(stderr, "hururack: unknown command '%s'\n", cmd);
     usage(stderr);
