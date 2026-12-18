@@ -73,6 +73,7 @@ QVariantMap RackModel::slotMap(int i) const
     else if (!strcmp(s.label, "flexeq_eq")) editor = QStringLiteral("flexeq-gui");
     else if (!strcmp(s.label, "speechfit_stereo")) editor = QStringLiteral("speechfit-gui");
     else if (!strcmp(s.label, "huruverb_reverb")) editor = QStringLiteral("huruverb-gui");
+    else if (!strcmp(s.label, "hurukey_synth")) editor = QStringLiteral("hurukey-gui");
 
     HrPlugin p;
     char err[256] = "";
@@ -226,6 +227,7 @@ void RackModel::openEditor(int slot)
     else if (lbl == QLatin1String("flexeq_eq")) prog = QStringLiteral("flexeq-gui");
     else if (lbl == QLatin1String("speechfit_stereo")) prog = QStringLiteral("speechfit-gui");
     else if (lbl == QLatin1String("huruverb_reverb")) prog = QStringLiteral("huruverb-gui");
+    else if (lbl == QLatin1String("hurukey_synth")) prog = QStringLiteral("hurukey-gui");
     if (prog.isEmpty()) {
         setStatus(QStringLiteral("%1 has no dedicated window — use its controls here").arg(lbl));
         return;

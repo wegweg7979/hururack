@@ -91,17 +91,25 @@ int hr_emit_conf(FILE *out, const HrRack *r, const char *target,
             r->count - 1, pl[r->count - 1].out_names[0],
             r->count - 1, pl[r->count - 1].out_names[1]);
     fprintf(out, "            }\n");
+    /* A generator slot (label ending in _synth) makes sound on its own, so the
+     * chain must keep processing while nothing feeds rack.sink: passive nodes
+     * only run while a player feeds them. Effect-only racks stay passive. */
+    int has_generator = 0;
+    for (int i = 0; i < r->count; ++i) {
+        const size_t n = strlen(r->slot[i].label);
+        if (n > 6 && strcmp(r->slot[i].label + n - 6, "_synth") == 0) has_generator = 1;
+    }
     fprintf(out, "            capture.props = {\n");
     fprintf(out, "                node.name        = \"rack.sink\"\n");
     fprintf(out, "                node.description = \"hururack\"\n");
     fprintf(out, "                media.class      = \"Audio/Sink\"\n");
     fprintf(out, "                audio.channels   = 2\n");
     fprintf(out, "                audio.position   = [ FL FR ]\n");
-    fprintf(out, "                node.passive     = true\n");
+    if (!has_generator) fprintf(out, "                node.passive     = true\n");
     fprintf(out, "            }\n");
     fprintf(out, "            playback.props = {\n");
     fprintf(out, "                node.name    = \"rack.playback\"\n");
-    fprintf(out, "                node.passive = true\n");
+    if (!has_generator) fprintf(out, "                node.passive = true\n");
     if (target && *target) fprintf(out, "                node.target  = \"%s\"\n", target);
     fprintf(out, "            }\n");
     fprintf(out, "        }\n");
