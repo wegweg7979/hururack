@@ -13,6 +13,9 @@ export HOME="$tmp/home"
 export XDG_CONFIG_HOME="$tmp/config"
 export XDG_STATE_HOME="$tmp/state"
 export HURURACK_CTL_DRYRUN=1
+# The throwaway tree is the test's sandbox; let dry-run write the config there
+# so the emitted config can be inspected. Real dry-runs stay read-only.
+export HURURACK_CTL_DRYRUN_WRITE=1
 export HURURACK_CTL_TARGET=dryrun.sink
 export LADSPA_PATH="$REAL_HOME/.local/lib/ladspa"
 unset HURURACK_RACK || true

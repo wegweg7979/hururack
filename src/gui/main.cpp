@@ -8,6 +8,7 @@
 #include <QGuiApplication>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QProcess>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickWindow>
@@ -21,6 +22,21 @@
 #include "theme.h"
 
 namespace {
+
+bool syncChainOn()
+{
+    QProcess p;
+    p.start(QStringLiteral("hururack-ctl"), QStringList{QStringLiteral("status")});
+    if (!p.waitForFinished(3000))
+        return false;
+    const QString out = QString::fromLocal8Bit(p.readAllStandardOutput());
+    for (const QString &line : out.split(QLatin1Char('\n'))) {
+        if (line.startsWith(QLatin1String("conf:")) &&
+            !line.contains(QLatin1String("(none)")))
+            return true;
+    }
+    return false;
+}
 
 struct Options {
     QString shotPath;
@@ -103,7 +119,7 @@ int main(int argc, char *argv[])
             const QVariantMap m = v.toMap();
             out << " · " << m.value("label").toString();
         }
-        out << " · chain " << (rack.chainOn() ? "on" : "off") << '\n';
+        out << " · chain " << (syncChainOn() ? "on" : "off") << '\n';
         out.flush();
         return 0;
     }
