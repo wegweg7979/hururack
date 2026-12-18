@@ -65,7 +65,7 @@ fi
 for want in "using port 0 ('Input L') as input 0" \
             "using port 4 ('Bypass') as control 0" \
             "using port 4 ('Highpass Hz') as control 0" \
-            "using port 22 ('Sample Rate') as control 18" \
+            "using port 22 ('Bypass') as control 18" \
             "using port 4 ('Bypass') as control 0" \
             "using port 1 ('Input (Left)') as input 0" \
             "using port 3 ('Input (Right)') as input 1" \
