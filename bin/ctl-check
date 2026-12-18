@@ -103,6 +103,15 @@ else
     ok "on refuses while 90-hurusat-sink.conf is present"
 fi
 rm -f "$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/90-hurusat-sink.conf"
+# huruverb's own sink chain is a newer plugin: the check must not be a stale
+# hardcoded list that forgets it (two sink chains fight over the default).
+echo "# dummy" > "$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/90-huruverb-sink.conf"
+if "$ctl" on >/dev/null 2>&1; then
+    bad "on started with an individual huruverb chain config present"
+else
+    ok "on refuses while 90-huruverb-sink.conf is present"
+fi
+rm -f "$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/90-huruverb-sink.conf"
 
 # --- --no-restart and unknown option ---
 out=$("$ctl" on --no-restart 2>&1) || bad "on --no-restart failed: $out"

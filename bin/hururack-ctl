@@ -96,12 +96,15 @@ hw_sink_name() {
     printf '%s' "$n"
 }
 
-# The rack is the one sink chain: individual app sink chains would fight it for
-# the default sink.
+# The rack is the one sink chain: individual app sink chains (any 90-*-sink.conf
+# except the rack's own) would fight it for the default sink.
 other_chains() {
-    local f out=""
-    for f in 90-hurusat-sink.conf 90-flexeq-sink.conf 90-speechfit-sink.conf; do
-        [ -f "$CONF_DIR/$f" ] && out="$out $f"
+    local f base out=""
+    for f in "$CONF_DIR"/90-*-sink.conf; do
+        [ -f "$f" ] || continue
+        base=$(basename "$f")
+        [ "$base" = "90-hururack-sink.conf" ] && continue
+        out="$out $base"
     done
     printf '%s' "${out# }"
 }
@@ -124,8 +127,15 @@ set_default_sink() {
         session_cmd wpctl set-default rack.sink
         return 0
     fi
-    local id
+    local id tries=0
+    # After a restart the sink node can take a moment to appear; wait up to ~3 s
+    # instead of giving up on the first look and leaving audio unrouted.
     id=$(pactl list short sinks 2>/dev/null | awk '$2 ~ /^rack/ {print $1; exit}')
+    while [ -z "$id" ] && [ "$tries" -lt 15 ]; do
+        sleep 0.2
+        tries=$((tries + 1))
+        id=$(pactl list short sinks 2>/dev/null | awk '$2 ~ /^rack/ {print $1; exit}')
+    done
     if [ -n "$id" ]; then
         session_cmd wpctl set-default "$id" && echo "default sink -> rack (id $id)"
     else
@@ -136,15 +146,26 @@ set_default_sink() {
     done
 }
 
+# wpctl set-default wants the numeric sink ID, not a node name; resolve it.
+sink_id_of() {
+    pactl list short sinks 2>/dev/null | awk -v n="$1" '$2 == n {print $1; exit}'
+}
+
 restore_default() {
-    local n
+    local n id
     if [ "$DRYRUN" = 1 ]; then
         n=$(cat "$STATE_DIR/target" 2>/dev/null || printf '%s' "${HURURACK_CTL_TARGET:-dryrun.sink}")
-    else
-        n=$(hw_sink_name)
+        session_cmd wpctl set-default "$n" >/dev/null && echo "default sink -> $n"
+        return 0
     fi
+    n=$(hw_sink_name)
     [ -n "$n" ] || return 0
-    session_cmd wpctl set-default "$n" >/dev/null && echo "default sink -> $n"
+    id=$(sink_id_of "$n")
+    if [ -n "$id" ]; then
+        wpctl set-default "$id" >/dev/null && echo "default sink -> $n (id $id)"
+    else
+        echo "warning: could not restore the default sink: '$n' is not in the graph" >&2
+    fi
 }
 
 # Apply the current state to a live chain: rewrite config, restart, re-route.
