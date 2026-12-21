@@ -61,6 +61,14 @@ int main(void)
             stereo_ok = 0;
     }
     check(stereo_ok, "every catalog entry is 2-in/2-out with port names");
+    /* Everything below dereferences cat.item[has_hs]/[has_eq]: stop here
+     * with a clean failure instead of indexing item[-1] on a machine
+     * where our plugins are not installed. */
+    if (has_hs < 0 || has_eq < 0) {
+        printf("\n%d checks, %d failures (our LADSPA plugins not found; "
+               "install hurusat/flexeq or set LADSPA_PATH)\n", checks, fails + 1);
+        return 1;
+    }
     if (has_hs >= 0) {
         const HrPlugin *p = &cat.item[has_hs];
         check(!strcmp(p->in_names[0], "Input L") && !strcmp(p->in_names[1], "Input R") &&
@@ -192,6 +200,35 @@ int main(void)
     check(hr_emit_conf(f, &broken, "hw.sink", err, sizeof(err)) != 0 &&
           strstr(err, "slot 0") != NULL,
           "a missing plugin fails emission naming the slot");
+
+    /* ---- hermetic fixture plugin ($HURURACK_FIXTURE_SO, tests/) ---- */
+    const char *fix = getenv("HURURACK_FIXTURE_SO");
+    if (fix && *fix) {
+        HrPlugin fp;
+        check(hr_load_label(fix, "fixture_weird", &fp, err, sizeof(err)) == 0 && fp.stereo,
+              "fixture plugin loads as stereo despite interleaved ports");
+        check(!strcmp(fp.in_names[0], "In \"L\"") && !strcmp(fp.in_names[1], "In \\ R") &&
+              !strcmp(fp.out_names[0], "Out \"L\"") && !strcmp(fp.out_names[1], "Out R"),
+              "fixture port names arrive in port order, verbatim");
+        float lo, hi;
+        hr_ctrl_range(&fp.ctrl[0], 48000, 0.5f, &lo, &hi);
+        check(lo == 0.0f && hi == 2.0f,
+              "hr_ctrl_range synthesizes 0..value*4 for an unbounded control");
+        HrRack fr;
+        memset(&fr, 0, sizeof(fr));
+        fr.count = 2;
+        for (int i = 0; i < 2; ++i) {
+            snprintf(fr.slot[i].plugin, sizeof(fr.slot[i].plugin), "%s", fix);
+            snprintf(fr.slot[i].label, sizeof(fr.slot[i].label), "fixture_weird");
+        }
+        reset_file(f);
+        check(hr_emit_conf(f, &fr, "hw.sink", err, sizeof(err)) == 0,
+              "emit renders a fixture->fixture chain");
+        slurp(f, out, 65536);
+        check(strstr(out, "output = \"s0:Out \\\"L\\\"\" input = \"s1:In \\\"L\\\"\"") != NULL &&
+              strstr(out, "\"s0:In \\\\ R\"") != NULL,
+              "quotes/backslashes in port names are escaped in the emitted config");
+    }
 
     fclose(f);
     free(out);

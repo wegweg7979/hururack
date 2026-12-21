@@ -1,11 +1,12 @@
 #!/bin/sh
 # bin/chain-check - the emitted rack config against a private PipeWire host:
-# a 3-node chain (hurusat_sat -> flexeq_eq -> amp_stereo) must load, accept
-# every control, and link s0 -> s1 -> s2. Own runtime dir, no session, no audio.
+# the 5-node chain built below (hurusat_sat -> flexeq_eq -> speechfit_stereo
+# -> huruverb_reverb -> amp_stereo) must load, accept every control, and
+# link s0 -> s1 -> s2 -> s3 -> s4. Own runtime dir, no session, no audio.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-make -C "$root" hururack hururack-ctl >/dev/null 2>&1 || make -C "$root" hururack >/dev/null
+make -C "$root" hururack >/dev/null
 
 run=$(mktemp -d)
 pid=""

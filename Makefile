@@ -26,11 +26,17 @@ install: all
 	@[ -f $(CONFDIR)/rack.conf ] || ./hururack init >/dev/null || true
 
 clean:
-	rm -f hururack tools/rack_check
+	rm -f hururack tools/rack_check tests/fixture_ladspa.so
 	rm -rf build
 
-check: all
-	./tools/rack_check
+# Hermetic fixture LADSPA plugin for rack_check (interleaved ports,
+# awkward names) so scanner/emitter checks do not depend on the
+# plugins installed on the machine running them.
+tests/fixture_ladspa.so: tests/fixture_ladspa.c $(HDRS)
+	$(CC) $(CFLAGS) -fPIC -shared -Isrc -o $@ $<
+
+check: all tests/fixture_ladspa.so
+	HURURACK_FIXTURE_SO=$(CURDIR)/tests/fixture_ladspa.so ./tools/rack_check
 	bash bin/ctl-check
 	bash bin/chain-check
 
@@ -50,4 +56,4 @@ install-gui: gui
 	install -m 644 pkgbuild/hururack-gui.desktop $(APPDIR)/hururack-gui.desktop
 	install -m 644 pkgbuild/hururack-gui.svg $(ICONDIR)/hururack-gui.svg
 
-.PHONY: all install gui gui-test install-gui clean
+.PHONY: all install gui gui-test install-gui clean check

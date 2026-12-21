@@ -87,12 +87,15 @@ hururack-gui --status
 
 ## Verification (`make check`)
 
-- `tools/rack_check` (33 checks): catalog scans our plugins and system LADSPAs,
+- `tools/rack_check` (40 checks, +5 with the fixture): catalog scans our plugins and system LADSPAs,
   sorted, stereo-only, reads hurusat's port names and Bypass default; state
-  add/save/reload/move/set round-trip; emitted config has node names `s0/s1`,
+  add/save/reload/move/set round-trip, atomic save, strict load (non-finite
+  and duplicate control lines, unreadable file); emitted config has node names `s0/s1`,
   correct `links`, graph inputs/outputs, stored control values, `nofail` sink
   block, target; one-slot chain has no `links`; empty rack and missing plugin
-  fail with named errors.
+  fail with named errors. With `$HURURACK_FIXTURE_SO` (built by `make check`
+  from `tests/fixture_ladspa.c`): interleaved ports, awkward port names are
+  escaped in the emitted config, unbounded-control ranges synthesized.
 - `bin/ctl-check` (dry run, throwaway HOME): init seeds hurusat+flexeq;
   available includes a system plugin; add off-chain stores state without
   restart; `on` writes a 3-node linked config with target; set/move/remove
@@ -112,10 +115,24 @@ hururack-gui --status
 
 ## Limits (v1)
 
-- Add/remove/reorder and generic control changes restart PipeWire (~2 s).
+- Applying edits restarts PipeWire (~2 s): add/remove/reorder and generic
+  control changes are batched behind `apply (restart)` in the window.
 - Controls of third-party plugins are stored in `rack.conf` and emitted into
-  the config; only plugins with their own shared-mmap bridge (hurusat, flexeq)
-  are live without restart.
+  the config; only plugins with their own shared-mmap bridge (hurusat,
+  flexeq, huruverb) are live without restart. speechfit edits rewrite the
+  slot's controls and take effect on the next apply.
+
+## Installing / uninstalling
+
+- CLI + ctl: `make install` (`PREFIX`/`DESTDIR` honored; ctl finds the
+  `hururack` binary next to itself, then on `PATH`).
+- GUI: `make install-gui`, or from the CMake build,
+  `cmake --install build` (binary, desktop entry, icon; needs Qt6
+  development files, or use `bin/gui-build`'s container).
+- Uninstall: `hururack-ctl off`, then remove the installed files
+  (`hururack`, `hururack-ctl`, `hururack-gui`, desktop entry, icon) and,
+  if wanted, `~/.config/hururack/`, `~/.local/state/hururack/` and
+  `~/.config/pipewire/pipewire.conf.d/90-hururack-sink.conf`.
 - Mono-only LADSPA labels are not offered (stereo chain only).
 - Up to 16 slots; latency is the sum of slot latencies; plugin sample rate is
   the graph rate (48 kHz defaults for SR-scaled controls).

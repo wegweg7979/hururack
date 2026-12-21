@@ -1,4 +1,5 @@
 build/
 hururack
 tools/rack_check
+tests/fixture_ladspa.so
 *.o

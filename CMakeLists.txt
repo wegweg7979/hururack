@@ -11,7 +11,10 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Qml Quick QuickControls2 Test)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Qml Quick QuickControls2)
+# Qt6::Test is only needed for the test executables; requiring it for a
+# plain application build forces test components onto every builder.
+option(HURURACK_BUILD_TESTS "Build the Qt test executables" ON)
 
 add_library(hururack_gui_core STATIC
   src/hururack_scan.c
@@ -41,14 +44,23 @@ qt_add_qml_module(hururack-gui
   OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/qml/HuruRack
   QML_FILES ${qml_sources})
 
-enable_testing()
-add_executable(hururack_gui_tests tests/gui_tests.cpp)
-target_link_libraries(hururack_gui_tests PRIVATE hururack_gui_core Qt6::Test)
-add_test(NAME hururack_gui_tests COMMAND hururack_gui_tests)
-set_tests_properties(hururack_gui_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+install(TARGETS hururack-gui RUNTIME DESTINATION bin)
+install(FILES pkgbuild/hururack-gui.desktop
+        DESTINATION share/applications)
+install(FILES pkgbuild/hururack-gui.svg
+        DESTINATION share/icons/hicolor/scalable/apps)
 
-add_executable(hururack_qml_wiring_tests tests/qml_wiring_tests.cpp)
-target_link_libraries(hururack_qml_wiring_tests PRIVATE hururack_gui_core Qt6::Test Qt6::Quick)
-target_compile_definitions(hururack_qml_wiring_tests PRIVATE HURURACK_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-add_test(NAME hururack_qml_wiring_tests COMMAND hururack_qml_wiring_tests)
-set_tests_properties(hururack_qml_wiring_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+if(HURURACK_BUILD_TESTS)
+  find_package(Qt6 REQUIRED COMPONENTS Test)
+  enable_testing()
+  add_executable(hururack_gui_tests tests/gui_tests.cpp)
+  target_link_libraries(hururack_gui_tests PRIVATE hururack_gui_core Qt6::Test)
+  add_test(NAME hururack_gui_tests COMMAND hururack_gui_tests)
+  set_tests_properties(hururack_gui_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+  add_executable(hururack_qml_wiring_tests tests/qml_wiring_tests.cpp)
+  target_link_libraries(hururack_qml_wiring_tests PRIVATE hururack_gui_core Qt6::Test Qt6::Quick)
+  target_compile_definitions(hururack_qml_wiring_tests PRIVATE HURURACK_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+  add_test(NAME hururack_qml_wiring_tests COMMAND hururack_qml_wiring_tests)
+  set_tests_properties(hururack_qml_wiring_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()

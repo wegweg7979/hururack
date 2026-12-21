@@ -1,6 +1,6 @@
 #!/bin/sh
 # C-side verification for hururack: build, scanner/state/emitter checks, ctl
-# dry run, and the emitted 3-node chain against a private PipeWire host.
+# dry run, and the emitted 5-node chain against a private PipeWire host.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"

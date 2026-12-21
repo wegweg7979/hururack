@@ -151,6 +151,41 @@ grep -q 'control = 1 -3' "$sp_rack" || bad "multi set did not store control 1"
 ok "multi set stores every pair in one file write"
 unset HURURACK_RACK
 
+# --- strict CLI parsing: garbage must never act on slot 0 ---
+# (state at this point: hurusat + flexeq from the speechfit detour unset
+# HURURACK_RACK again; use the sandbox rack from the init section)
+if "$HOME/.local/bin/hururack" remove garbage >/dev/null 2>&1; then
+    bad "remove garbage succeeded (atoi slot 0 trap)"
+else
+    ok "remove with a non-numeric slot is rejected"
+fi
+if "$HOME/.local/bin/hururack" set 0 Bypass bananas >/dev/null 2>&1; then
+    bad "set with a non-numeric value succeeded"
+else
+    ok "set with a non-numeric value is rejected"
+fi
+slots_now=$("$HOME/.local/bin/hururack" --list | grep -c '^[0-9]')
+[ "$slots_now" -ge 1 ] && ok "rejected edits left the rack intact ($slots_now slots)" || bad "rack changed after rejected edits"
+
+# --- ctl: missing option values must fail fast, not hang ---
+if timeout 5 "$ctl" on --target >/dev/null 2>&1; then
+    bad "'on --target' with no value succeeded"
+else
+    ok "'on --target' with no value fails immediately (no hang)"
+fi
+if timeout 5 "$ctl" add foo --plugin >/dev/null 2>&1; then
+    bad "'add --plugin' with no value succeeded"
+else
+    ok "'add --plugin' with no value fails immediately (no hang)"
+fi
+out=$("$ctl" --help 2>&1) || bad "--help failed: $out"
+expect 'hururack-ctl on' "$out" "--help prints usage and exits 0"
+
+# --- status --porcelain is the GUI's contract ---
+out=$("$ctl" status --porcelain 2>&1) || bad "status --porcelain failed: $out"
+expect 'chain_on=0' "$out" "porcelain reports chain_on=0 after off"
+expect 'conf=' "$out" "porcelain reports conf="
+
 # --- status reports state ---
 out=$("$ctl" status 2>&1) || bad "status failed: $out"
 expect 'slots:    ' "$out" "status reports the slots"
