@@ -13,6 +13,7 @@ extern "C" {
 typedef struct {
     char   plugin[HR_PATH_LEN];
     char   label[HR_LABEL_LEN];
+    int    generator;         /* makes sound alone: chain must stay non-passive */
     int    n_ctrl;
     int    ctrl_idx[HR_MAX_CTRL];
     float  ctrl_val[HR_MAX_CTRL];

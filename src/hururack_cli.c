@@ -36,7 +36,8 @@ static void usage(FILE *out)
         "  --slot-of LABEL               print the slot index of LABEL (exit 1 if absent)\n"
         "  --describe N                  slot N with its controls, ranges and values\n"
         "  init                          create the default rack (hurusat + flexeq)\n"
-        "  add LABEL [--plugin PATH]     append a slot with default controls\n"
+        "  add LABEL [--plugin PATH] [--generator]\n"
+        "                                append a slot with default controls\n"
         "  remove N                      remove slot N\n"
         "  move N up|down                reorder slot N\n"
         "  set N CTRL VALUE [CTRL VALUE ...]  set control(s) (index or name) on slot N\n"
@@ -183,7 +184,7 @@ static int cmd_init(HrRack *r)
     return 0;
 }
 
-static int cmd_add(HrRack *r, const char *label, const char *plugin, int fs)
+static int cmd_add(HrRack *r, const char *label, const char *plugin, int fs, int generator)
 {
     HrPlugin p;
     char err[256] = "";
@@ -214,6 +215,7 @@ static int cmd_add(HrRack *r, const char *label, const char *plugin, int fs)
         fprintf(stderr, "hururack: rack is full (max %d slots)\n", HR_MAX_SLOTS);
         return 1;
     }
+    if (generator) r->slot[idx].generator = 1;
     if (hr_rack_save(r) != 0) {
         fprintf(stderr, "hururack: could not save rack state\n");
         return 1;
@@ -333,16 +335,19 @@ int main(int argc, char **argv)
     if (!strcmp(cmd, "add")) {
         if (argc < 3) { usage(stderr); return 2; }
         const char *label = argv[2], *plugin = NULL;
+        int generator = 0;
         for (int i = 3; i < argc; ++i) {
             if (!strcmp(argv[i], "--plugin")) {
                 if (i + 1 >= argc) { fprintf(stderr, "hururack: --plugin needs a value\n"); return 2; }
                 plugin = argv[++i];
+            } else if (!strcmp(argv[i], "--generator")) {
+                generator = 1;
             } else {
                 fprintf(stderr, "hururack: add: unexpected argument '%s'\n", argv[i]);
                 return 2;
             }
         }
-        return cmd_add(&r, label, plugin, hr_default_fs());
+        return cmd_add(&r, label, plugin, hr_default_fs(), generator);
     }
     if (!strcmp(cmd, "remove")) {
         int n;

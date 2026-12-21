@@ -114,7 +114,7 @@ int main(void)
 
     /* hand-edited state: junk lines must not corrupt the rack */
     FILE *hf = fopen(path, "w");
-    fprintf(hf, "slot = hurusat_sat \"%s\"\ncontrol = 0 nan\ncontrol = 0 0.25\ncontrol = 0 0.75\ncontrol = -2 9\ncontrol = 99 9\n",
+    fprintf(hf, "slot = hurusat_sat \"%s\"\ngenerator = 1\ncontrol = 0 nan\ncontrol = 0 0.25\ncontrol = 0 0.75\ncontrol = -2 9\ncontrol = 99 9\n",
             cat.item[has_hs].plugin);
     fprintf(hf, "slot = broken_no_path\ncontrol = 0 1\n");
     fclose(hf);
@@ -123,6 +123,7 @@ int main(void)
           "a slot line without a plugin path is skipped, not fused to the previous slot");
     check(hx.slot[0].n_ctrl == 1 && fabsf(hx.slot[0].ctrl_val[0] - 0.75f) < 1e-6f,
           "non-finite/negative/huge control lines are dropped; a duplicate index replaces");
+    check(hx.slot[0].generator == 1, "generator = 1 line loads onto its slot");
 
     /* unreadable state is an error, not an empty rack */
     chmod(path, 0000);
@@ -235,6 +236,13 @@ int main(void)
         check(strstr(out, "output = \"s0:Out \\\"L\\\"\" input = \"s1:In \\\"L\\\"\"") != NULL &&
               strstr(out, "\"s0:In \\\\ R\"") != NULL,
               "quotes/backslashes in port names are escaped in the emitted config");
+        check(strstr(out, "node.passive") != NULL,
+              "effect-only fixture chain stays passive");
+        fr.slot[0].generator = 1;
+        reset_file(f);
+        check(hr_emit_conf(f, &fr, "hw.sink", err, sizeof(err)) == 0 &&
+              (slurp(f, out, 65536), strstr(out, "node.passive") == NULL),
+              "generator flag (no _synth label) makes the chain non-passive");
     }
 
     fclose(f);

@@ -86,6 +86,7 @@ QVariantMap RackModel::slotMap(int i) const
     m.insert(QStringLiteral("index"), i);
     m.insert(QStringLiteral("label"), QString::fromLatin1(s.label));
     m.insert(QStringLiteral("plugin"), QString::fromLatin1(s.plugin));
+    m.insert(QStringLiteral("generator"), s.generator != 0);
     QString name = QString::fromLatin1(s.label);
     const QString editor = editorForLabel(s.label);
 

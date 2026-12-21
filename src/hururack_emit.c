@@ -146,13 +146,15 @@ int hr_emit_conf(FILE *out, const HrRack *r, const char *target,
     fprint_escaped(out, pl[r->count - 1].out_names[1]);
     fputs("\" ]\n", out);
     fprintf(out, "            }\n");
-    /* A generator slot (label ending in _synth) makes sound on its own, so the
-     * chain must keep processing while nothing feeds rack.sink: passive nodes
-     * only run while a player feeds them. Effect-only racks stay passive. */
+    /* A generator slot makes sound on its own, so the chain must keep
+     * processing while nothing feeds rack.sink: passive nodes only run
+     * while a player feeds them. Explicit per-slot flag in state;
+     * labels ending in _synth imply it for states predating the flag. */
     int has_generator = 0;
     for (int i = 0; i < r->count; ++i) {
         const size_t n = strlen(r->slot[i].label);
-        if (n > 6 && strcmp(r->slot[i].label + n - 6, "_synth") == 0) has_generator = 1;
+        if (r->slot[i].generator) has_generator = 1;
+        else if (n > 6 && strcmp(r->slot[i].label + n - 6, "_synth") == 0) has_generator = 1;
     }
     fprintf(out, "            capture.props = {\n");
     fprintf(out, "                node.name        = \"rack.sink\"\n");

@@ -80,6 +80,10 @@ int hr_rack_load(HrRack *r)
             snprintf(sl->label, sizeof(sl->label), "%s", label);
             snprintf(sl->plugin, sizeof(sl->plugin), "%s", plug);
             cur = r->count++;
+        } else if (!strcmp(key, "generator") && cur >= 0) {
+            char *end = NULL;
+            long g = strtol(val, &end, 10);
+            if (end != val) r->slot[cur].generator = g != 0;
         } else if (!strcmp(key, "control") && cur >= 0) {
             HrSlot *sl = &r->slot[cur];
             char *sp = val;
@@ -139,6 +143,7 @@ int hr_rack_save(const HrRack *r)
     for (int i = 0; i < r->count; ++i) {
         const HrSlot *s = &r->slot[i];
         fprintf(f, "slot = %s \"%s\"\n", s->label, s->plugin);
+        if (s->generator) fprintf(f, "generator = 1\n");
         for (int c = 0; c < s->n_ctrl; ++c)
             fprintf(f, "control = %d %.9g\n", s->ctrl_idx[c], (double)s->ctrl_val[c]);
     }

@@ -34,7 +34,10 @@ bash bin/gui-test           # Qt tests + offscreen window render
 
   `control = INDEX VALUE` lines belong to the preceding slot; control indices
   are the LADSPA control ordinals (what PipeWire numbers controls in
-  `control = { N = v }`), not port indices.
+  `control = { N = v }`), not port indices. A `generator = 1` line under a
+  slot marks a sound-producing plugin: the emitted chain then stays
+  non-passive so it runs with no input (set it with `add --generator`;
+  labels ending in `_synth` imply it for older state files).
 - **Scanner** (`src/hururack_scan.c`): walks `~/.local/lib/ladspa`, `~/.ladspa`,
   `$LADSPA_PATH`, `/usr/local/lib/ladspa`, `/usr/lib64/ladspa`, `/usr/lib/ladspa`;
   `dlopen`s every `.so` and reads descriptors. Only labels with 2 audio inputs
@@ -87,7 +90,7 @@ hururack-gui --status
 
 ## Verification (`make check`)
 
-- `tools/rack_check` (42 checks, +5 with the fixture): catalog scans our plugins and system LADSPAs,
+- `tools/rack_check` (45 checks, +5 with the fixture): catalog scans our plugins and system LADSPAs,
   sorted, stereo-only, reads hurusat's port names and Bypass default; state
   add/save/reload/move/set round-trip, atomic save, strict load (non-finite
   and duplicate control lines, unreadable file); emitted config has node names `s0/s1`,
