@@ -26,12 +26,48 @@ set -uo pipefail
 CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/pipewire/pipewire.conf.d"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/hururack"
 CONF="$CONF_DIR/90-hururack-sink.conf"
-BIN="$HOME/.local/bin/hururack"
 DRYRUN="${HURURACK_CTL_DRYRUN:-0}"
-mkdir -p "$STATE_DIR"
+
+# The hururack binary is expected next to this script (make install puts
+# both in the same bin dir), then on PATH, then in ~/.local/bin. The old
+# hardcode of ~/.local/bin broke any PREFIX/DESTDIR install.
+BIN=""
+_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
+[ -n "$_script_dir" ] && [ -x "$_script_dir/hururack" ] && BIN="$_script_dir/hururack"
+if [ -z "$BIN" ] && command -v hururack >/dev/null 2>&1; then
+    BIN="$(command -v hururack)"
+fi
+[ -n "$BIN" ] || BIN="$HOME/.local/bin/hururack"
 
 die() { echo "hururack-ctl: $*" >&2; exit 1; }
 need() { [ -x "$1" ] || die "missing $1 (run 'make install' first)"; }
+
+usage() {
+    cat <<'EOF'
+hururack-ctl - manage the hururack PipeWire chain (one virtual sink whose
+filter graph is the rack slots in order: s0 -> s1 -> ...).
+
+  hururack-ctl on [--target NAME] [--no-restart]
+  hururack-ctl off
+  hururack-ctl use | unuse         # route (or stop routing) the default sink
+  hururack-ctl retarget [--target NAME]
+  hururack-ctl reload              # rewrite config + restart (after state edits)
+  hururack-ctl status [--porcelain]
+  hururack-ctl init | list | available
+  hururack-ctl add LABEL [--plugin PATH]
+  hururack-ctl remove N
+  hururack-ctl move N up|down
+  hururack-ctl set N CTRL VALUE
+
+Structural edits (add/remove/move) and generic control sets rewrite the chain
+config and restart PipeWire when the chain is installed: the filter graph is
+static in the config, so that is the only way to change the node list. Our
+own plugins (hurusat/flexeq/huruverb) keep their live controls in their own
+shared mmap files, so editing presets in their windows needs no restart.
+
+HURURACK_CTL_DRYRUN=1 prints the session commands instead of running them.
+EOF
+}
 
 session_cmd() {
     if [ "$DRYRUN" = 1 ]; then
@@ -47,6 +83,7 @@ RESTART_UNITS="pipewire.service pipewire-pulse.service wireplumber.service"
 RESTART_GAP_MS=2100
 
 wait_for_restart_slot() {
+    mkdir -p "$STATE_DIR"
     local stamp="$STATE_DIR/restart.stamp" now last gap need
     now=$(date +%s%N)
     last=$(cat "$stamp" 2>/dev/null || echo 0)
@@ -116,8 +153,15 @@ write_conf() {
         echo "dry-run: would record target $target in $STATE_DIR/target"
         return 0
     fi
-    mkdir -p "$CONF_DIR" || die "cannot create $CONF_DIR"
-    "$BIN" --emit-conf --target "$target" > "$CONF" || { rm -f "$CONF"; die "could not emit rack config (empty rack or broken slot)"; }
+    mkdir -p "$CONF_DIR" "$STATE_DIR" || die "cannot create $CONF_DIR"
+    # Emit beside the target and rename, so a failed emission (empty rack,
+    # broken slot) leaves the previous working config in place.
+    local tmp="$CONF.tmp.$$"
+    if ! "$BIN" --emit-conf --target "$target" > "$tmp"; then
+        rm -f "$tmp"
+        die "could not emit rack config (empty rack or broken slot)"
+    fi
+    mv "$tmp" "$CONF" || { rm -f "$tmp"; die "could not install $CONF"; }
     echo "$target" > "$STATE_DIR/target"
     echo "wrote $CONF"
 }
@@ -178,14 +222,20 @@ apply_live() {
     set_default_sink
 }
 
+case "${1:-}" in
+    --help|-h|help) usage; exit 0 ;;
+esac
 cmd=${1:-status}; shift || true
-target_opt="" norestart=0
+target_opt="" norestart=0 porcelain=0
 args=()
 while [ $# -gt 0 ]; do
     case "$1" in
-        --target) target_opt="${2:-}"; shift 2 ;;
+        # A missing value must die here: 'shift 2' with one arg left fails
+        # without advancing, which used to spin this loop forever.
+        --target) [ $# -ge 2 ] || die "--target needs a value"; target_opt="$2"; shift 2 ;;
         --no-restart) norestart=1; shift ;;
-        --plugin) args+=("--plugin" "${2:-}"); shift 2 ;;
+        --porcelain) porcelain=1; shift ;;
+        --plugin) [ $# -ge 2 ] || die "--plugin needs a value"; args+=("--plugin" "$2"); shift 2 ;;
         -*) die "unknown option $1" ;;
         *) args+=("$1"); shift ;;
     esac
@@ -230,6 +280,10 @@ on)
     echo "hururack chain enabled (target: $target)"
     ;;
 off)
+    if [ ! -f "$CONF" ]; then
+        echo "chain is not installed; nothing to remove"
+        exit 0
+    fi
     rm -f "$CONF"
     echo "removed hururack config"
     restart_pw
@@ -260,6 +314,17 @@ retarget)
     restart_pw; set_default_sink
     ;;
 status)
+    if [ "$porcelain" = 1 ]; then
+        # Stable machine-readable form for the GUI; the human format
+        # below is free to change, this one is a contract.
+        if [ -f "$CONF" ]; then conf_now="$CONF"; chain_on=1; else conf_now=""; chain_on=0; fi
+        echo "conf=$conf_now"
+        echo "target=$(cat "$STATE_DIR/target" 2>/dev/null || echo '')"
+        echo "chain_on=$chain_on"
+        echo "others=$(other_chains)"
+        echo "slots=$([ -x "$BIN" ] && $BIN --list 2>/dev/null | awk '$1 ~ /^[0-9]+$/ {n++} END {print n+0}')"
+        exit 0
+    fi
     echo "binary:   $([ -x "$BIN" ] && echo "$BIN" || echo MISSING)"
     echo "conf:     $([ -f "$CONF" ] && echo "$CONF" || echo '(none)')"
     echo "target:   $(cat "$STATE_DIR/target" 2>/dev/null || echo '(unset)')"
@@ -270,7 +335,8 @@ status)
     echo "routed:   $(case "$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\(.*\)"/\1/p')" in rack*) echo yes ;; *) echo no ;; esac)"
     ;;
 *)
-    sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+    echo "hururack-ctl: unknown command '$cmd'" >&2
+    usage >&2
     exit 2
     ;;
 esac
