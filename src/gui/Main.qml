@@ -280,7 +280,18 @@ ApplicationWindow {
                                 font.pixelSize: 11
                                 color: theme.foreground
                             }
+                            Switch {
+                                visible: ctrl.isToggle
+                                Layout.preferredWidth: 122
+                                checked: ctrl.value > 0.5
+                                onToggled: {
+                                    const want = checked ? 1 : 0
+                                    if (want !== Math.round(ctrl.value))
+                                        rack.setControl(slotCard.slotIndex, ctrl.index, want)
+                                }
+                            }
                             Slider {
+                                visible: !ctrl.isToggle
                                 objectName: "ctrl_" + slotCard.slotIndex + "_" + ctrl.index
                                 Layout.preferredWidth: 122
                                 from: 0

@@ -26,13 +26,13 @@ namespace {
 bool syncChainOn()
 {
     QProcess p;
-    p.start(QStringLiteral("hururack-ctl"), QStringList{QStringLiteral("status")});
+    p.start(QStringLiteral("hururack-ctl"),
+            QStringList{QStringLiteral("status"), QStringLiteral("--porcelain")});
     if (!p.waitForFinished(3000))
         return false;
     const QString out = QString::fromLocal8Bit(p.readAllStandardOutput());
     for (const QString &line : out.split(QLatin1Char('\n'))) {
-        if (line.startsWith(QLatin1String("conf:")) &&
-            !line.contains(QLatin1String("(none)")))
+        if (line.startsWith(QLatin1String("chain_on=1")))
             return true;
     }
     return false;

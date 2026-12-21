@@ -10,13 +10,29 @@
 
 namespace {
 constexpr int kFs = 48000;
+
+// Dedicated editor windows for our own plugins; empty for generic LADSPA.
+// Single source of truth for both the slot cards and openEditor().
+QString editorForLabel(const char *label)
+{
+    if (!strcmp(label, "hurusat_sat")) return QStringLiteral("hurusat-gui");
+    if (!strcmp(label, "flexeq_eq")) return QStringLiteral("flexeq-gui");
+    if (!strcmp(label, "speechfit_stereo")) return QStringLiteral("speechfit-gui");
+    if (!strcmp(label, "huruverb_reverb")) return QStringLiteral("huruverb-gui");
+    if (!strcmp(label, "hurukey_synth")) return QStringLiteral("hurukey-gui");
+    return {};
 }
+}  // namespace
 
 RackModel::RackModel(QObject *parent) : QObject(parent)
 {
     m_chainPoll.setInterval(3000);
     connect(&m_chainPoll, &QTimer::timeout, this, &RackModel::refreshChain);
     m_chainPoll.start();
+
+    m_saveTimer.setSingleShot(true);
+    connect(&m_saveTimer, &QTimer::timeout, this, &RackModel::flushSave);
+    m_saveClock.start();
 
     HrCatalog cat;
     char err[256] = "";
@@ -36,6 +52,7 @@ RackModel::RackModel(QObject *parent) : QObject(parent)
 
 RackModel::~RackModel()
 {
+    flushSave();
     m_chainPoll.stop();
     if (m_ctlProc) {
         m_ctlProc->disconnect(this);
@@ -55,7 +72,9 @@ void RackModel::setStatus(const QString &s)
 
 void RackModel::reloadState()
 {
-    if (!m_demo) hr_rack_load(&m_rack);
+    m_descCache.clear();
+    if (!m_demo && hr_rack_load(&m_rack) != 0)
+        setStatus(QStringLiteral("cannot read the rack state file — check its permissions"));
     buildMaps();
     emit slotsChanged();
 }
@@ -68,32 +87,36 @@ QVariantMap RackModel::slotMap(int i) const
     m.insert(QStringLiteral("label"), QString::fromLatin1(s.label));
     m.insert(QStringLiteral("plugin"), QString::fromLatin1(s.plugin));
     QString name = QString::fromLatin1(s.label);
-    QString editor;
-    if (!strcmp(s.label, "hurusat_sat")) editor = QStringLiteral("hurusat-gui");
-    else if (!strcmp(s.label, "flexeq_eq")) editor = QStringLiteral("flexeq-gui");
-    else if (!strcmp(s.label, "speechfit_stereo")) editor = QStringLiteral("speechfit-gui");
-    else if (!strcmp(s.label, "huruverb_reverb")) editor = QStringLiteral("huruverb-gui");
-    else if (!strcmp(s.label, "hurukey_synth")) editor = QStringLiteral("hurukey-gui");
+    const QString editor = editorForLabel(s.label);
 
+    // Descriptors are cached: this runs on every slider tick during a
+    // drag, and dlopen-ing every slot each time would stutter badly.
+    const QString cacheKey = QString::fromLatin1(s.plugin) + QLatin1Char('|') +
+                             QString::fromLatin1(s.label);
     HrPlugin p;
-    char err[256] = "";
+    bool havePlugin = false;
+    const auto cached = m_descCache.constFind(cacheKey);
+    if (cached != m_descCache.constEnd()) {
+        p = cached.value();
+        havePlugin = true;
+    } else {
+        char err[256] = "";
+        if (hr_load_label(s.plugin, s.label, &p, err, sizeof(err)) == 0) {
+            m_descCache.insert(cacheKey, p);
+            havePlugin = true;
+        }
+    }
+
     QVariantList ctrls;
-    if (hr_load_label(s.plugin, s.label, &p, err, sizeof(err)) == 0) {
+    if (havePlugin) {
         name = QString::fromLatin1(p.name);
         for (int c = 0; c < p.n_ctrl && c < HR_MAX_CTRL; ++c) {
             const HrCtrl &hc = p.ctrl[c];
-            float lo, hi, def;
-            hr_ctrl_bounds(&hc, kFs, &lo, &hi, &def);
             float v = hr_ctrl_default(&hc, kFs);
             for (int k = 0; k < s.n_ctrl; ++k)
                 if (s.ctrl_idx[k] == c) { v = s.ctrl_val[k]; break; }
-            const bool bbelow = (hc.hint & LADSPA_HINT_BOUNDED_BELOW) != 0;
-            const bool babove = (hc.hint & LADSPA_HINT_BOUNDED_ABOVE) != 0;
-            // Unbounded controls (some system plugins leave bounds 0..0) still
-            // need a usable slider range.
-            if (!bbelow) lo = 0.0f;
-            if (!babove) hi = v > 0.0f ? v * 4.0f : 2.0f;
-            if (hi <= lo) hi = lo + 2.0f;
+            float lo, hi;
+            hr_ctrl_range(&hc, kFs, v, &lo, &hi);
             QVariantMap cm;
             cm.insert(QStringLiteral("index"), c);
             cm.insert(QStringLiteral("name"), QString::fromLatin1(hc.name));
@@ -101,6 +124,7 @@ QVariantMap RackModel::slotMap(int i) const
             cm.insert(QStringLiteral("hi"), (double)hi);
             cm.insert(QStringLiteral("value"), (double)v);
             cm.insert(QStringLiteral("isInt"), hr_ctrl_is_integer(&hc) != 0);
+            cm.insert(QStringLiteral("isToggle"), (hc.hint & LADSPA_HINT_TOGGLED) != 0);
             cm.insert(QStringLiteral("isLog"), hr_ctrl_is_log(&hc) != 0 && lo > 0.0f && hi > lo);
             ctrls.append(cm);
         }
@@ -123,6 +147,46 @@ static int saveIfLive(HrRack *r, bool demo)
 {
     if (demo) return 0;
     return hr_rack_save(r);
+}
+
+// Slider drags fire setControl per pixel: save the first edit immediately,
+// then at most every 200 ms with a trailing flush on timer expiry/destruction.
+void RackModel::scheduleSave()
+{
+    if (m_demo) return;
+    const qint64 now = m_saveClock.elapsed();
+    if (m_lastSaveMs < 0 || now - m_lastSaveMs >= 200) {
+        m_savePending = false;
+        m_saveTimer.stop();
+        if (saveIfLive(&m_rack, false) != 0)
+            setStatus(QStringLiteral("could not write the rack state file"));
+        else
+            m_lastSaveMs = m_saveClock.elapsed();
+        return;
+    }
+    m_savePending = true;
+    m_saveTimer.start(int(200 - (now - m_lastSaveMs)));
+}
+
+void RackModel::flushSave()
+{
+    if (!m_savePending) return;
+    m_savePending = false;
+    m_saveTimer.stop();
+    if (saveIfLive(&m_rack, m_demo) != 0)
+        setStatus(QStringLiteral("could not write the rack state file"));
+    else
+        m_lastSaveMs = m_saveClock.elapsed();
+}
+
+// Structural edits used to restart PipeWire per click (and were silently
+// dropped while a restart was already running). They now join control
+// edits in the dirty/apply flow: one restart applies everything.
+void RackModel::markDirtyForApply(const QString &statusText)
+{
+    if (m_demo || !m_chainOn) return;
+    if (!m_dirty) { m_dirty = true; emit dirtyChanged(); }
+    setStatus(statusText);
 }
 
 void RackModel::addPlugin(const QString &label, const QString &plugin)
@@ -151,7 +215,7 @@ void RackModel::addPlugin(const QString &label, const QString &plugin)
     buildMaps();
     emit slotsChanged();
     setStatus(QStringLiteral("added slot %1: %2").arg(idx).arg(QString::fromLatin1(p.label)));
-    if (m_chainOn) runCtl(QStringLiteral("reload"), QStringLiteral("updating the chain (PipeWire restart, ~2 s)…"), true);
+    markDirtyForApply(QStringLiteral("slot added — press 'apply (restart)' to update the chain"));
 }
 
 void RackModel::removeSlot(int index)
@@ -166,7 +230,7 @@ void RackModel::removeSlot(int index)
     buildMaps();
     emit slotsChanged();
     setStatus(QStringLiteral("removed %1").arg(lbl));
-    if (m_chainOn) runCtl(QStringLiteral("reload"), QStringLiteral("updating the chain (PipeWire restart, ~2 s)…"), true);
+    markDirtyForApply(QStringLiteral("slot removed — press 'apply (restart)' to update the chain"));
 }
 
 void RackModel::moveSlot(int index, int dir)
@@ -179,17 +243,14 @@ void RackModel::moveSlot(int index, int dir)
     buildMaps();
     emit slotsChanged();
     setStatus(QStringLiteral("slot %1 moved %2").arg(index).arg(dir < 0 ? QStringLiteral("up") : QStringLiteral("down")));
-    if (m_chainOn) runCtl(QStringLiteral("reload"), QStringLiteral("updating the chain (PipeWire restart, ~2 s)…"), true);
+    markDirtyForApply(QStringLiteral("slot reordered — press 'apply (restart)' to update the chain"));
 }
 
 void RackModel::setControl(int slot, int ctrlIndex, double value)
 {
     if (slot < 0 || slot >= m_rack.count) return;
     if (hr_rack_set(&m_rack, slot, ctrlIndex, (float)value) != 0) return;
-    if (saveIfLive(&m_rack, m_demo) != 0) {
-        setStatus(QStringLiteral("could not write the rack state file"));
-        return;
-    }
+    scheduleSave();
     buildMaps();
     emit slotsChanged();
     if (m_chainOn) {
@@ -204,6 +265,13 @@ void RackModel::apply()
 {
     if (!m_chainOn) {
         setStatus(QStringLiteral("chain is off — enable it to apply"));
+        return;
+    }
+    flushSave(); // the reload re-reads the state file; include the last slider tick
+    if (m_chainBusy) {
+        // Don't drop the request: replay it when the running ctl finishes.
+        m_pendingApply = true;
+        setStatus(QStringLiteral("queued — will apply when the current restart finishes"));
         return;
     }
     runCtl(QStringLiteral("reload"), QStringLiteral("applying — PipeWire restart, audio drops ~2 s…"), false);
@@ -222,12 +290,7 @@ void RackModel::openEditor(int slot)
 {
     if (slot < 0 || slot >= m_rack.count) return;
     const QString lbl = QString::fromLatin1(m_rack.slot[slot].label);
-    QString prog;
-    if (lbl == QLatin1String("hurusat_sat")) prog = QStringLiteral("hurusat-gui");
-    else if (lbl == QLatin1String("flexeq_eq")) prog = QStringLiteral("flexeq-gui");
-    else if (lbl == QLatin1String("speechfit_stereo")) prog = QStringLiteral("speechfit-gui");
-    else if (lbl == QLatin1String("huruverb_reverb")) prog = QStringLiteral("huruverb-gui");
-    else if (lbl == QLatin1String("hurukey_synth")) prog = QStringLiteral("hurukey-gui");
+    const QString prog = editorForLabel(m_rack.slot[slot].label);
     if (prog.isEmpty()) {
         setStatus(QStringLiteral("%1 has no dedicated window — use its controls here").arg(lbl));
         return;
@@ -236,7 +299,10 @@ void RackModel::openEditor(int slot)
         setStatus(QStringLiteral("could not start %1").arg(prog));
         return;
     }
-    setStatus(QStringLiteral("opened %1 (edits there go live through its shared file)").arg(prog));
+    if (lbl == QLatin1String("speechfit_stereo"))
+        setStatus(QStringLiteral("opened %1 (its edits rewrite the slot controls; apply restarts the chain)").arg(prog));
+    else
+        setStatus(QStringLiteral("opened %1 (edits there go live through its shared file)").arg(prog));
 }
 
 void RackModel::runCtl(const QString &action, const QString &busyText, bool structural)
@@ -279,7 +345,7 @@ void RackModel::finishCtl(QProcess *p, int rc, const QString &action)
     } else if (action == QLatin1String("reload") && rc != 0) {
         /* chain stays whatever it was; the status line tells the story */
     }
-    if (action == QLatin1String("reload") && rc == 0 && m_dirty) {
+    if ((action == QLatin1String("reload") || action == QLatin1String("on")) && rc == 0 && m_dirty) {
         m_dirty = false;
         emit dirtyChanged();
     }
@@ -291,6 +357,13 @@ void RackModel::finishCtl(QProcess *p, int rc, const QString &action)
     else
         setStatus(last.isEmpty() ? QStringLiteral("chain %1").arg(action) : last);
     p->deleteLater();
+    if (m_pendingApply) {
+        m_pendingApply = false;
+        if (rc == 0 && m_chainOn) {
+            flushSave(); // edits queued during the restart may still be throttled
+            runCtl(QStringLiteral("reload"), QStringLiteral("applying — PipeWire restart, audio drops ~2 s…"), false);
+        }
+    }
 }
 
 void RackModel::refreshChain()
@@ -309,8 +382,7 @@ void RackModel::refreshChain()
         bool on = false;
         const QString out = QString::fromLocal8Bit(p->readAllStandardOutput());
         for (const QString &line : out.split(QLatin1Char('\n'))) {
-            if (line.startsWith(QLatin1String("conf:")) &&
-                !line.contains(QLatin1String("(none)")))
+            if (line.startsWith(QLatin1String("chain_on=1")))
                 on = true;
         }
         if (m_ctlProc != p) { p->deleteLater(); return; }
@@ -318,13 +390,15 @@ void RackModel::refreshChain()
         if (m_chainOn != on) { m_chainOn = on; emit chainChanged(); }
         p->deleteLater();
     });
-    p->start(QStringLiteral("hururack-ctl"), QStringList{QStringLiteral("status")});
+    p->start(QStringLiteral("hururack-ctl"),
+             QStringList{QStringLiteral("status"), QStringLiteral("--porcelain")});
 }
 
 void RackModel::demoSeed()
 {
     // Offscreen render / screenshots: a 3-slot rack in memory, state file untouched.
     m_demo = true;
+    m_descCache.clear();
     memset(&m_rack, 0, sizeof(m_rack));
     HrCatalog cat;
     char err[256] = "";

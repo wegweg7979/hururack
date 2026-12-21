@@ -1,5 +1,7 @@
 #pragma once
 
+#include <QElapsedTimer>
+#include <QHash>
 #include <QObject>
 #include <QProcess>
 #include <QString>
@@ -62,6 +64,9 @@ private:
     QVariantMap slotMap(int i) const;
     void runCtl(const QString &action, const QString &busyText, bool structural);
     void finishCtl(QProcess *p, int rc, const QString &action);
+    void scheduleSave();
+    void flushSave();
+    void markDirtyForApply(const QString &statusText);
 
     HrRack m_rack;
     QVariantList m_slots;
@@ -74,4 +79,16 @@ private:
     QTimer m_chainPoll;
     bool m_chainOn = false;
     bool m_chainBusy = false;
+    bool m_pendingApply = false;
+
+    // Descriptor cache, keyed "plugin|label": slotMap() runs on every
+    // slider tick, and dlopen-ing every slot per tick is indefensible.
+    mutable QHash<QString, HrPlugin> m_descCache;
+
+    // Control edits save throttled (first edit immediate, then at most
+    // every 200 ms with a trailing flush), not once per slider pixel.
+    QTimer m_saveTimer;
+    QElapsedTimer m_saveClock;
+    qint64 m_lastSaveMs = -1;
+    bool m_savePending = false;
 };

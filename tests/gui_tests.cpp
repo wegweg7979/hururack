@@ -139,7 +139,7 @@ void GuiTests::chainToggleDryRun()
     s.write("#!/bin/sh\n"
             "conf=\"$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/90-hururack-sink.conf\"\n"
             "case \"$1\" in\n"
-            "  status) if [ -f \"$conf\" ]; then echo \"conf:     $conf\"; else echo \"conf:     (none)\"; fi ;;\n"
+            "  status) if [ \"$2\" = \"--porcelain\" ]; then if [ -f \"$conf\" ]; then echo \"chain_on=1\"; else echo \"chain_on=0\"; fi; elif [ -f \"$conf\" ]; then echo \"conf:     $conf\"; else echo \"conf:     (none)\"; fi ;;\n"
             "  on) mkdir -p \"$(dirname \"$conf\")\"; echo x > \"$conf\"; echo \"hururack chain enabled\" ;;\n"
             "  off) rm -f \"$conf\"; echo \"removed hururack config\" ;;\n"
             "  reload) echo \"rewrote chain\" ;;\n"

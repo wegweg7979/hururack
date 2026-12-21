@@ -131,9 +131,13 @@ void Theme::reload()
 
     // The shell's own font is what the bar is drawn in; a monospace fallback is
     // the honest default when the setting is missing.
+    // HURURACK_SHELL_TOML wins; FLEXEQ_SHELL_TOML kept as a legacy alias
+    // (this theme code originated in flexeq's window).
     const QString shellToml = qEnvironmentVariable(
-        "FLEXEQ_SHELL_TOML",
-        QDir::homePath() + QStringLiteral("/.config/omarchy/shell.toml"));
+        "HURURACK_SHELL_TOML",
+        qEnvironmentVariable(
+            "FLEXEQ_SHELL_TOML",
+            QDir::homePath() + QStringLiteral("/.config/omarchy/shell.toml")));
     QFile toml(shellToml);
     if (toml.open(QIODevice::ReadOnly | QIODevice::Text)) {
         static const QRegularExpression fontRe(
@@ -150,18 +154,27 @@ void Theme::reload()
 
 void Theme::refreshRounding()
 {
-    QProcess proc;
-    proc.start(m_hyprctl, {QStringLiteral("-j"), QStringLiteral("getoption"),
-                           QStringLiteral("decoration:rounding")});
-    if (!proc.waitForFinished(1200) || proc.exitStatus() != QProcess::NormalExit)
+    // Async on purpose: this runs every 5 s, and a synchronous
+    // waitForFinished() here would freeze the UI thread whenever
+    // hyprctl is slow to answer.
+    if (m_roundingProc.state() != QProcess::NotRunning)
         return;
-    static const QRegularExpression intRe(QStringLiteral(R"re("int"\s*:\s*(-?\d+))re"));
-    const auto match = intRe.match(QString::fromUtf8(proc.readAllStandardOutput()));
-    if (!match.hasMatch())
-        return;
-    const int radius = std::max(0, match.captured(1).toInt());
-    if (radius == m_radius)
-        return;
-    m_radius = radius;
-    emit changed();
+    connect(&m_roundingProc, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+            this, [this](int, QProcess::ExitStatus status) {
+                if (status != QProcess::NormalExit)
+                    return;
+                static const QRegularExpression intRe(
+                    QStringLiteral(R"re("int"\s*:\s*(-?\d+))re"));
+                const auto match = intRe.match(
+                    QString::fromUtf8(m_roundingProc.readAllStandardOutput()));
+                if (!match.hasMatch())
+                    return;
+                const int radius = std::max(0, match.captured(1).toInt());
+                if (radius == m_radius)
+                    return;
+                m_radius = radius;
+                emit changed();
+            }, Qt::UniqueConnection);
+    m_roundingProc.start(m_hyprctl, {QStringLiteral("-j"), QStringLiteral("getoption"),
+                                     QStringLiteral("decoration:rounding")});
 }
