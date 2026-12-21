@@ -11,10 +11,15 @@
  *   hururack set N CTRL VALUE              CTRL = control index or name
  */
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+
+#define HURURACK_VERSION "0.1.0" /* keep in sync with CMakeLists.txt */
 
 #include "hururack_emit.h"
 #include "hururack_scan.h"
@@ -35,6 +40,7 @@ static void usage(FILE *out)
         "  remove N                      remove slot N\n"
         "  move N up|down                reorder slot N\n"
         "  set N CTRL VALUE [CTRL VALUE ...]  set control(s) (index or name) on slot N\n"
+        "  --version                     print the version\n"
         "State file: $HURURACK_RACK or $XDG_CONFIG_HOME/hururack/rack.conf\n");
 }
 
@@ -45,12 +51,41 @@ static int is_number(const char *s)
     return 1;
 }
 
+/* Slot indices are user input: "remove garbage" must fail, never act on
+ * slot 0 the way atoi() would. Whole-string decimal only, no sign. */
+static int parse_slot_arg(const char *s, int *out)
+{
+    if (!is_number(s)) return -1;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (errno == ERANGE || !end || *end || v < 0 || v > INT_MAX) return -1;
+    *out = (int)v;
+    return 0;
+}
+
+/* Control values likewise: reject junk ("bananas" -> 0) and non-finite
+ * results (nan/inf would otherwise be emitted into the PipeWire config). */
+static int parse_value_arg(const char *s, float *out)
+{
+    if (!s || !*s) return -1;
+    errno = 0;
+    char *end = NULL;
+    float v = strtof(s, &end);
+    if (!end || end == s || *end) return -1;
+    if (!isfinite(v)) return -1;
+    *out = v;
+    return 0;
+}
+
 static int find_ctrl(const HrPlugin *p, const char *arg)
 {
     if (is_number(arg)) {
-        long i = atol(arg);
-        if (i >= 0 && i < p->n_ctrl) return (int)i;
-        return -1;
+        errno = 0;
+        char *end = NULL;
+        long i = strtol(arg, &end, 10);
+        if (errno == ERANGE || !end || *end || i < 0 || i >= p->n_ctrl) return -1;
+        return (int)i;
     }
     for (int i = 0; i < p->n_ctrl; ++i)
         if (!strcasecmp(p->ctrl[i].name, arg)) return i;
@@ -213,11 +248,20 @@ static int cmd_set(HrRack *r, int n, char **args, int nargs, int fs)
                     p.label, ctrl_arg);
             return 1;
         }
-        float v = (float)atof(val_arg);
+        float v;
+        if (parse_value_arg(val_arg, &v) != 0) {
+            fprintf(stderr, "hururack: invalid value '%s' for control '%s'\n",
+                    val_arg, ctrl_arg);
+            return 1;
+        }
         float lo, hi, def;
         hr_ctrl_bounds(&p.ctrl[ci], fs, &lo, &hi, &def);
+        float orig = v;
         if ((p.ctrl[ci].hint & LADSPA_HINT_BOUNDED_BELOW) && v < lo) v = lo;
         if ((p.ctrl[ci].hint & LADSPA_HINT_BOUNDED_ABOVE) && v > hi) v = hi;
+        if (v != orig)
+            fprintf(stderr, "hururack: warning: %g clamped to %g (%s bounds %g..%g)\n",
+                    (double)orig, (double)v, p.ctrl[ci].name, (double)lo, (double)hi);
         hr_rack_set(r, n, ci, v);
     }
     if (hr_rack_save(r) != 0) {
@@ -240,6 +284,7 @@ int main(int argc, char **argv)
     if (argc < 2) { usage(stderr); return 2; }
     const char *cmd = argv[1];
     if (!strcmp(cmd, "--help") || !strcmp(cmd, "-h")) { usage(stdout); return 0; }
+    if (!strcmp(cmd, "--version")) { printf("hururack %s\n", HURURACK_VERSION); return 0; }
     if (!strcmp(cmd, "--available")) return cmd_available();
 
     HrRack r;
@@ -255,13 +300,24 @@ int main(int argc, char **argv)
     }
     if (!strcmp(cmd, "init")) return cmd_init(&r);
     if (!strcmp(cmd, "--describe")) {
-        if (argc < 3) { usage(stderr); return 2; }
-        return cmd_describe(&r, atoi(argv[2]));
+        int n;
+        if (argc < 3 || parse_slot_arg(argv[2], &n) != 0) {
+            fprintf(stderr, "hururack: --describe needs a slot number\n");
+            return 2;
+        }
+        return cmd_describe(&r, n);
     }
     if (!strcmp(cmd, "--emit-conf")) {
         const char *target = NULL;
-        for (int i = 2; i + 1 < argc; ++i)
-            if (!strcmp(argv[i], "--target")) target = argv[i + 1];
+        for (int i = 2; i < argc; ++i) {
+            if (!strcmp(argv[i], "--target")) {
+                if (i + 1 >= argc) { fprintf(stderr, "hururack: --target needs a value\n"); return 2; }
+                target = argv[++i];
+            } else {
+                fprintf(stderr, "hururack: --emit-conf: unexpected argument '%s'\n", argv[i]);
+                return 2;
+            }
+        }
         char err[256] = "";
         if (hr_emit_conf(stdout, &r, target, err, sizeof(err)) != 0) {
             fprintf(stderr, "hururack: %s\n", err);
@@ -272,13 +328,23 @@ int main(int argc, char **argv)
     if (!strcmp(cmd, "add")) {
         if (argc < 3) { usage(stderr); return 2; }
         const char *label = argv[2], *plugin = NULL;
-        for (int i = 3; i + 1 < argc; ++i)
-            if (!strcmp(argv[i], "--plugin")) plugin = argv[i + 1];
+        for (int i = 3; i < argc; ++i) {
+            if (!strcmp(argv[i], "--plugin")) {
+                if (i + 1 >= argc) { fprintf(stderr, "hururack: --plugin needs a value\n"); return 2; }
+                plugin = argv[++i];
+            } else {
+                fprintf(stderr, "hururack: add: unexpected argument '%s'\n", argv[i]);
+                return 2;
+            }
+        }
         return cmd_add(&r, label, plugin, 48000);
     }
     if (!strcmp(cmd, "remove")) {
-        if (argc < 3) { usage(stderr); return 2; }
-        int n = atoi(argv[2]);
+        int n;
+        if (argc < 3 || parse_slot_arg(argv[2], &n) != 0) {
+            fprintf(stderr, "hururack: remove needs a slot number\n");
+            return 2;
+        }
         if (n < 0 || n >= r.count) {
             fprintf(stderr, "hururack: no slot %d\n", n);
             return 1;
@@ -290,7 +356,11 @@ int main(int argc, char **argv)
     }
     if (!strcmp(cmd, "move")) {
         if (argc < 4) { usage(stderr); return 2; }
-        int n = atoi(argv[2]);
+        int n;
+        if (parse_slot_arg(argv[2], &n) != 0) {
+            fprintf(stderr, "hururack: move needs a slot number\n");
+            return 2;
+        }
         int dir = !strcmp(argv[3], "up") ? -1 : (!strcmp(argv[3], "down") ? 1 : 0);
         if (!dir) { fprintf(stderr, "hururack: move needs 'up' or 'down'\n"); return 2; }
         if (hr_rack_move(&r, n, dir) != 0) {
@@ -303,7 +373,12 @@ int main(int argc, char **argv)
     }
     if (!strcmp(cmd, "set")) {
         if (argc < 5) { usage(stderr); return 2; }
-        return cmd_set(&r, atoi(argv[2]), argv + 3, argc - 3, 48000);
+        int n;
+        if (parse_slot_arg(argv[2], &n) != 0) {
+            fprintf(stderr, "hururack: set needs a slot number\n");
+            return 2;
+        }
+        return cmd_set(&r, n, argv + 3, argc - 3, 48000);
     }
     fprintf(stderr, "hururack: unknown command '%s'\n", cmd);
     usage(stderr);
