@@ -1,10 +1,49 @@
 /* hururack_emit.c - PipeWire filter-chain emission for the rack. */
 #include "hururack_emit.h"
 
+#include <ctype.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "hururack_scan.h"
+
+/* Plugin paths, labels and port names come from state and from arbitrary
+ * .so descriptors; none of them may break out of the SPA string they are
+ * interpolated into. Writes s with JSON-style escapes (no surrounding quotes). */
+static void fprint_escaped(FILE *out, const char *s)
+{
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        switch (*p) {
+        case '"':  fputs("\\\"", out); break;
+        case '\\': fputs("\\\\", out); break;
+        case '\n': fputs("\\n", out); break;
+        case '\r': fputs("\\r", out); break;
+        case '\t': fputs("\\t", out); break;
+        default:
+            if (*p < 0x20) fprintf(out, "\\u%04x", *p);
+            else fputc(*p, out);
+        }
+    }
+}
+
+static int label_is_simple(const char *s)
+{
+    if (!*s) return 0;
+    for (; *s; ++s)
+        if (!isalnum((unsigned char)*s) && *s != '_' && *s != '-') return 0;
+    return 1;
+}
+
+/* Ordinary LADSPA labels stay bare (as existing configs/tests expect);
+ * anything else is emitted as a quoted, escaped string. */
+static void fprint_label(FILE *out, const char *s)
+{
+    if (label_is_simple(s)) { fputs(s, out); return; }
+    fputc('"', out);
+    fprint_escaped(out, s);
+    fputc('"', out);
+}
 
 int hr_emit_conf(FILE *out, const HrRack *r, const char *target,
                  char *err, size_t errn)
@@ -57,14 +96,20 @@ int hr_emit_conf(FILE *out, const HrRack *r, const char *target,
         fprintf(out, "                    {\n");
         fprintf(out, "                        type   = ladspa\n");
         fprintf(out, "                        name   = s%d\n", i);
-        fprintf(out, "                        plugin = \"%s\"\n", s->plugin);
-        fprintf(out, "                        label  = %s\n", s->label);
+        fputs("                        plugin = \"", out);
+        fprint_escaped(out, s->plugin);
+        fputs("\"\n", out);
+        fputs("                        label  = ", out);
+        fprint_label(out, s->label);
+        fputc('\n', out);
         if (pl[i].n_ctrl > 0) {
             fprintf(out, "                        control = {\n");
             for (int c = 0; c < pl[i].n_ctrl; ++c) {
                 float v = hr_ctrl_default(&pl[i].ctrl[c], 48000);
                 for (int k = 0; k < s->n_ctrl; ++k)
                     if (s->ctrl_idx[k] == c) { v = s->ctrl_val[k]; break; }
+                if (!isfinite(v)) v = hr_ctrl_default(&pl[i].ctrl[c], 48000);
+                if (!isfinite(v)) v = 0.0f;
                 if (hr_ctrl_is_integer(&pl[i].ctrl[c]))
                     fprintf(out, "                            %d = %d\n", c, (int)(v + (v < 0 ? -0.5f : 0.5f)));
                 else
@@ -78,18 +123,28 @@ int hr_emit_conf(FILE *out, const HrRack *r, const char *target,
     if (r->count > 1) {
         fprintf(out, "                links = [\n");
         for (int i = 0; i + 1 < r->count; ++i) {
-            fprintf(out, "                    { output = \"s%d:%s\" input = \"s%d:%s\" }\n",
-                    i, pl[i].out_names[0], i + 1, pl[i + 1].in_names[0]);
-            fprintf(out, "                    { output = \"s%d:%s\" input = \"s%d:%s\" }\n",
-                    i, pl[i].out_names[1], i + 1, pl[i + 1].in_names[1]);
+            for (int ch = 0; ch < 2; ++ch) {
+                fputs("                    { output = \"s", out);
+                fprintf(out, "%d:", i);
+                fprint_escaped(out, pl[i].out_names[ch]);
+                fputs("\" input = \"s", out);
+                fprintf(out, "%d:", i + 1);
+                fprint_escaped(out, pl[i + 1].in_names[ch]);
+                fputs("\" }\n", out);
+            }
         }
         fprintf(out, "                ]\n");
     }
-    fprintf(out, "                inputs  = [ \"s0:%s\" \"s0:%s\" ]\n",
-            pl[0].in_names[0], pl[0].in_names[1]);
-    fprintf(out, "                outputs = [ \"s%d:%s\" \"s%d:%s\" ]\n",
-            r->count - 1, pl[r->count - 1].out_names[0],
-            r->count - 1, pl[r->count - 1].out_names[1]);
+    fputs("                inputs  = [ \"s0:", out);
+    fprint_escaped(out, pl[0].in_names[0]);
+    fputs("\" \"s0:", out);
+    fprint_escaped(out, pl[0].in_names[1]);
+    fputs("\" ]\n", out);
+    fprintf(out, "                outputs = [ \"s%d:", r->count - 1);
+    fprint_escaped(out, pl[r->count - 1].out_names[0]);
+    fprintf(out, "\" \"s%d:", r->count - 1);
+    fprint_escaped(out, pl[r->count - 1].out_names[1]);
+    fputs("\" ]\n", out);
     fprintf(out, "            }\n");
     /* A generator slot (label ending in _synth) makes sound on its own, so the
      * chain must keep processing while nothing feeds rack.sink: passive nodes
@@ -110,7 +165,11 @@ int hr_emit_conf(FILE *out, const HrRack *r, const char *target,
     fprintf(out, "            playback.props = {\n");
     fprintf(out, "                node.name    = \"rack.playback\"\n");
     if (!has_generator) fprintf(out, "                node.passive = true\n");
-    if (target && *target) fprintf(out, "                node.target  = \"%s\"\n", target);
+    if (target && *target) {
+        fputs("                node.target  = \"", out);
+        fprint_escaped(out, target);
+        fputs("\"\n", out);
+    }
     fprintf(out, "            }\n");
     fprintf(out, "        }\n");
     fprintf(out, "    }\n");

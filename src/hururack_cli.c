@@ -145,9 +145,9 @@ static int cmd_describe(const HrRack *r, int n)
     }
     printf("slot %d  %s  %s  (%s)\n", n, p.label, p.name, p.plugin);
     for (int c = 0; c < p.n_ctrl; ++c) {
-        float lo, hi, def;
-        hr_ctrl_bounds(&p.ctrl[c], 48000, &lo, &hi, &def);
+        float lo, hi;
         float v = ctrl_value(s, &p.ctrl[c], c, 48000);
+        hr_ctrl_range(&p.ctrl[c], 48000, v, &lo, &hi);
         printf("  %2d  %-28s  %g..%g  %g%s%s\n", c, p.ctrl[c].name,
                (double)lo, (double)hi, (double)v,
                hr_ctrl_is_log(&p.ctrl[c]) ? "  log" : "",

@@ -64,6 +64,11 @@ float hr_ctrl_default(const HrCtrl *c, int fs);
 /* Scale a control's bounds/default by fs when the SAMPLE_RATE hint is set. */
 void hr_ctrl_bounds(const HrCtrl *c, int fs, float *lo, float *hi, float *def);
 
+/* Usable slider/display range at fs for a control currently at `value`:
+ * scaled bounds, with a synthesized range for unbounded hints (several
+ * plugins leave bounds 0..0). Shared by CLI --describe and the GUI. */
+void hr_ctrl_range(const HrCtrl *c, int fs, float value, float *lo, float *hi);
+
 int hr_ctrl_is_log(const HrCtrl *c);
 int hr_ctrl_is_integer(const HrCtrl *c);
 

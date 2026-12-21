@@ -20,6 +20,9 @@ static void fill_entry(const LADSPA_Descriptor *d, const char *path, HrPlugin *p
     snprintf(p->label, sizeof(p->label), "%s", d->Label ? d->Label : "");
     snprintf(p->name, sizeof(p->name), "%s", d->Name ? d->Name : "");
     p->uid = d->UniqueID;
+    /* A malformed .so must not crash the host: without the port arrays
+     * there is nothing trustworthy to read, so the entry stays non-stereo. */
+    if (!d->PortDescriptors || !d->PortNames || !d->PortRangeHints) return;
     for (int i = 0; i < d->PortCount; ++i) {
         const LADSPA_PortDescriptor pd = d->PortDescriptors[i];
         if (!LADSPA_IS_PORT_AUDIO(pd)) continue;
@@ -182,6 +185,15 @@ void hr_ctrl_bounds(const HrCtrl *c, int fs, float *lo, float *hi, float *def)
     *hi = scale ? c->hi * sr : c->hi;
     *def = scale ? c->def * sr : c->def;
     (void)def;
+}
+
+void hr_ctrl_range(const HrCtrl *c, int fs, float value, float *lo, float *hi)
+{
+    float def;
+    hr_ctrl_bounds(c, fs, lo, hi, &def);
+    if (!(c->hint & LADSPA_HINT_BOUNDED_BELOW)) *lo = 0.0f;
+    if (!(c->hint & LADSPA_HINT_BOUNDED_ABOVE)) *hi = value > 0.0f ? value * 4.0f : 2.0f;
+    if (*hi <= *lo) *hi = *lo + 2.0f;
 }
 
 float hr_ctrl_default(const HrCtrl *c, int fs)
