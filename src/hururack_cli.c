@@ -288,7 +288,12 @@ int main(int argc, char **argv)
     if (!strcmp(cmd, "--available")) return cmd_available();
 
     HrRack r;
-    hr_rack_load(&r);
+    if (hr_rack_load(&r) != 0) {
+        char path[HR_PATH_LEN] = "?";
+        hr_rack_path(path, sizeof(path));
+        fprintf(stderr, "hururack: cannot read rack state %s\n", path);
+        return 1;
+    }
 
     if (!strcmp(cmd, "--list")) return cmd_list(&r);
     if (!strcmp(cmd, "--slot-of")) {

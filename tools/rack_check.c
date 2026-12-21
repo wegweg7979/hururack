@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "hururack_emit.h"
@@ -102,6 +103,31 @@ int main(void)
     hr_rack_load(&r3);
     check(r3.slot[1].n_ctrl == 1 && fabsf(r3.slot[1].ctrl_val[0] - 1.0f) < 1e-6f,
           "set value round-trips through the state file");
+
+    /* hand-edited state: junk lines must not corrupt the rack */
+    FILE *hf = fopen(path, "w");
+    fprintf(hf, "slot = hurusat_sat \"%s\"\ncontrol = 0 nan\ncontrol = 0 0.25\ncontrol = 0 0.75\ncontrol = -2 9\ncontrol = 99 9\n",
+            cat.item[has_hs].plugin);
+    fprintf(hf, "slot = broken_no_path\ncontrol = 0 1\n");
+    fclose(hf);
+    HrRack hx;
+    check(hr_rack_load(&hx) == 0 && hx.count == 1,
+          "a slot line without a plugin path is skipped, not fused to the previous slot");
+    check(hx.slot[0].n_ctrl == 1 && fabsf(hx.slot[0].ctrl_val[0] - 0.75f) < 1e-6f,
+          "non-finite/negative/huge control lines are dropped; a duplicate index replaces");
+
+    /* unreadable state is an error, not an empty rack */
+    chmod(path, 0000);
+    check(hr_rack_load(&hx) != 0, "an unreadable state file fails to load");
+    chmod(path, 0644);
+
+    /* set rejects non-finite values; save leaves no temp file behind */
+    check(hr_rack_load(&hx) == 0 && hx.count == 1, "state reloads after permissions restored");
+    check(hr_rack_set(&hx, 0, 0, NAN) != 0, "hr_rack_set refuses NaN");
+    check(hr_rack_save(&hx) == 0, "save after hand-edited load");
+    char tmpname[600];
+    snprintf(tmpname, sizeof(tmpname), "%s.tmp%ld", path, (long)getpid());
+    check(access(tmpname, F_OK) != 0, "atomic save leaves no temp file");
 
     /* move down swaps 0 and 1, move up restores */
     check(hr_rack_move(&r3, 0, +1) == 0 && !strcmp(r3.slot[0].label, "flexeq_eq") &&

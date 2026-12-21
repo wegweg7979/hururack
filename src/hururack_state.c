@@ -2,11 +2,14 @@
 #include "hururack_state.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 int hr_rack_path(char *buf, size_t n)
 {
@@ -47,7 +50,7 @@ int hr_rack_load(HrRack *r)
     char path[HR_PATH_LEN];
     if (hr_rack_path(path, sizeof(path)) != 0) return -1;
     FILE *f = fopen(path, "r");
-    if (!f) return 0; /* no state yet = empty rack */
+    if (!f) return errno == ENOENT ? 0 : -1; /* missing = empty; unreadable = error */
     char line[1024];
     int cur = -1;
     while (fgets(line, sizeof(line), f)) {
@@ -66,12 +69,12 @@ int hr_rack_load(HrRack *r)
             char *sp = val;
             while (*sp && !isspace((unsigned char)*sp)) sp++;
             size_t ll = (size_t)(sp - val);
-            if (ll == 0 || ll >= HR_LABEL_LEN) continue;
+            if (ll == 0 || ll >= HR_LABEL_LEN) { cur = -1; continue; }
             memcpy(label, val, ll);
             label[ll] = 0;
             while (*sp && isspace((unsigned char)*sp)) sp++;
             unquote(sp, plug, sizeof(plug));
-            if (!*plug) continue;
+            if (!*plug) { cur = -1; continue; }
             HrSlot *sl = &r->slot[r->count];
             memset(sl, 0, sizeof(*sl));
             snprintf(sl->label, sizeof(sl->label), "%s", label);
@@ -79,14 +82,19 @@ int hr_rack_load(HrRack *r)
             cur = r->count++;
         } else if (!strcmp(key, "control") && cur >= 0) {
             HrSlot *sl = &r->slot[cur];
-            if (sl->n_ctrl >= HR_MAX_CTRL) continue;
             char *sp = val;
             char *end = NULL;
             long idx = strtol(sp, &end, 10);
-            if (end == sp) continue;
+            if (end == sp || idx < 0 || idx >= HR_MAX_CTRL) continue;
             sp = end;
             double v = strtod(sp, &end);
-            if (end == sp) continue;
+            if (end == sp || !isfinite(v)) continue;
+            /* a repeated index replaces, matching hr_rack_set semantics */
+            int dup = -1;
+            for (int k = 0; k < sl->n_ctrl; ++k)
+                if (sl->ctrl_idx[k] == (int)idx) { dup = k; break; }
+            if (dup >= 0) { sl->ctrl_val[dup] = (float)v; continue; }
+            if (sl->n_ctrl >= HR_MAX_CTRL) continue;
             sl->ctrl_idx[sl->n_ctrl] = (int)idx;
             sl->ctrl_val[sl->n_ctrl] = (float)v;
             sl->n_ctrl++;
@@ -119,7 +127,12 @@ int hr_rack_save(const HrRack *r)
     char path[HR_PATH_LEN];
     if (hr_rack_path(path, sizeof(path)) != 0) return -1;
     mkdir_parents(path);
-    FILE *f = fopen(path, "w");
+    /* Write to a sibling temp file and rename: a crash or a racing CLI/GUI
+     * save must never leave a truncated rack.conf behind. */
+    char tmp[HR_PATH_LEN + 32];
+    if (snprintf(tmp, sizeof(tmp), "%s.tmp%ld", path, (long)getpid()) >= (int)sizeof(tmp))
+        return -1;
+    FILE *f = fopen(tmp, "w");
     if (!f) return -1;
     fprintf(f, "# hururack - ordered audio chain (edited by hururack / hururack-ctl)\n");
     fprintf(f, "# slot = LABEL \"PLUGIN_SO\"  then one control = INDEX VALUE per port\n");
@@ -127,9 +140,13 @@ int hr_rack_save(const HrRack *r)
         const HrSlot *s = &r->slot[i];
         fprintf(f, "slot = %s \"%s\"\n", s->label, s->plugin);
         for (int c = 0; c < s->n_ctrl; ++c)
-            fprintf(f, "control = %d %.6g\n", s->ctrl_idx[c], s->ctrl_val[c]);
+            fprintf(f, "control = %d %.9g\n", s->ctrl_idx[c], (double)s->ctrl_val[c]);
     }
-    return fclose(f) == 0 ? 0 : -1;
+    if (fclose(f) != 0 || rename(tmp, path) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
 }
 
 int hr_rack_add(HrRack *r, const HrPlugin *p, int fs)
@@ -174,7 +191,7 @@ int hr_rack_has_ctrl(const HrSlot *s, int ctrl_index)
 
 int hr_rack_set(HrRack *r, int slot, int ctrl_index, float value)
 {
-    if (slot < 0 || slot >= r->count) return -1;
+    if (slot < 0 || slot >= r->count || ctrl_index < 0 || !isfinite(value)) return -1;
     HrSlot *s = &r->slot[slot];
     for (int i = 0; i < s->n_ctrl; ++i) {
         if (s->ctrl_idx[i] == ctrl_index) {
