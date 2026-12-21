@@ -105,10 +105,10 @@ int hr_emit_conf(FILE *out, const HrRack *r, const char *target,
         if (pl[i].n_ctrl > 0) {
             fprintf(out, "                        control = {\n");
             for (int c = 0; c < pl[i].n_ctrl; ++c) {
-                float v = hr_ctrl_default(&pl[i].ctrl[c], 48000);
+                float v = hr_ctrl_default(&pl[i].ctrl[c], hr_default_fs());
                 for (int k = 0; k < s->n_ctrl; ++k)
                     if (s->ctrl_idx[k] == c) { v = s->ctrl_val[k]; break; }
-                if (!isfinite(v)) v = hr_ctrl_default(&pl[i].ctrl[c], 48000);
+                if (!isfinite(v)) v = hr_ctrl_default(&pl[i].ctrl[c], hr_default_fs());
                 if (!isfinite(v)) v = 0.0f;
                 if (hr_ctrl_is_integer(&pl[i].ctrl[c]))
                     fprintf(out, "                            %d = %d\n", c, (int)(v + (v < 0 ? -0.5f : 0.5f)));

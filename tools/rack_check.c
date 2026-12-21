@@ -201,6 +201,13 @@ int main(void)
           strstr(err, "slot 0") != NULL,
           "a missing plugin fails emission naming the slot");
 
+    /* sample-rate selection: $HURURACK_FS or the 48000 fallback */
+    setenv("HURURACK_FS", "44100", 1);
+    check(hr_default_fs() == 44100, "hr_default_fs honours HURURACK_FS");
+    setenv("HURURACK_FS", "garbage", 1);
+    check(hr_default_fs() == 48000, "hr_default_fs falls back to 48000 on garbage");
+    unsetenv("HURURACK_FS");
+
     /* ---- hermetic fixture plugin ($HURURACK_FIXTURE_SO, tests/) ---- */
     const char *fix = getenv("HURURACK_FIXTURE_SO");
     if (fix && *fix) {

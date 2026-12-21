@@ -9,7 +9,7 @@
 #include "ladspa_min.h"
 
 namespace {
-constexpr int kFs = 48000;
+const int kFs = hr_default_fs(); // $HURURACK_FS or 48000, as in the CLI
 
 // Dedicated editor windows for our own plugins; empty for generic LADSPA.
 // Single source of truth for both the slot cards and openEditor().

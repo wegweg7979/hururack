@@ -236,5 +236,16 @@ float hr_ctrl_default(const HrCtrl *c, int fs)
     }
 }
 
+int hr_default_fs(void)
+{
+    const char *e = getenv("HURURACK_FS");
+    if (e && *e) {
+        char *end = NULL;
+        long v = strtol(e, &end, 10);
+        if (end && !*end && v >= 8000 && v <= 384000) return (int)v;
+    }
+    return 48000;
+}
+
 int hr_ctrl_is_log(const HrCtrl *c) { return (c->hint & LADSPA_HINT_LOGARITHMIC) != 0; }
 int hr_ctrl_is_integer(const HrCtrl *c) { return (c->hint & LADSPA_HINT_INTEGER) != 0; }

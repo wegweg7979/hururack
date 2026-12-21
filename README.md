@@ -87,7 +87,7 @@ hururack-gui --status
 
 ## Verification (`make check`)
 
-- `tools/rack_check` (40 checks, +5 with the fixture): catalog scans our plugins and system LADSPAs,
+- `tools/rack_check` (42 checks, +5 with the fixture): catalog scans our plugins and system LADSPAs,
   sorted, stereo-only, reads hurusat's port names and Bypass default; state
   add/save/reload/move/set round-trip, atomic save, strict load (non-finite
   and duplicate control lines, unreadable file); emitted config has node names `s0/s1`,
@@ -134,6 +134,8 @@ hururack-gui --status
   if wanted, `~/.config/hururack/`, `~/.local/state/hururack/` and
   `~/.config/pipewire/pipewire.conf.d/90-hururack-sink.conf`.
 - Mono-only LADSPA labels are not offered (stereo chain only).
-- Up to 16 slots; latency is the sum of slot latencies; plugin sample rate is
-  the graph rate (48 kHz defaults for SR-scaled controls).
+- Up to 16 slots; latency is the sum of slot latencies. SR-scaled control
+  defaults/bounds assume the graph rate from `$HURURACK_FS` (default
+  48000) — set it to your PipeWire graph rate (e.g. 44100/96000) before
+  adding slots with such controls.
 - Rack replaces the per-app sinks; disable hurusat-ctl/flexeq-ctl chains first.

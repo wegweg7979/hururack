@@ -146,8 +146,8 @@ static int cmd_describe(const HrRack *r, int n)
     printf("slot %d  %s  %s  (%s)\n", n, p.label, p.name, p.plugin);
     for (int c = 0; c < p.n_ctrl; ++c) {
         float lo, hi;
-        float v = ctrl_value(s, &p.ctrl[c], c, 48000);
-        hr_ctrl_range(&p.ctrl[c], 48000, v, &lo, &hi);
+        float v = ctrl_value(s, &p.ctrl[c], c, hr_default_fs());
+        hr_ctrl_range(&p.ctrl[c], hr_default_fs(), v, &lo, &hi);
         printf("  %2d  %-28s  %g..%g  %g%s%s\n", c, p.ctrl[c].name,
                (double)lo, (double)hi, (double)v,
                hr_ctrl_is_log(&p.ctrl[c]) ? "  log" : "",
@@ -172,7 +172,7 @@ static int cmd_init(HrRack *r)
     static const char *want[] = { "hurusat_sat", "flexeq_eq" };
     for (int i = 0; i < 2; ++i) {
         int k = hr_catalog_find(&cat, want[i]);
-        if (k >= 0) hr_rack_add(r, &cat.item[k], 48000);
+        if (k >= 0) hr_rack_add(r, &cat.item[k], hr_default_fs());
     }
     if (hr_rack_save(r) != 0) {
         fprintf(stderr, "hururack: could not write %s\n", path);
@@ -342,7 +342,7 @@ int main(int argc, char **argv)
                 return 2;
             }
         }
-        return cmd_add(&r, label, plugin, 48000);
+        return cmd_add(&r, label, plugin, hr_default_fs());
     }
     if (!strcmp(cmd, "remove")) {
         int n;
@@ -383,7 +383,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "hururack: set needs a slot number\n");
             return 2;
         }
-        return cmd_set(&r, n, argv + 3, argc - 3, 48000);
+        return cmd_set(&r, n, argv + 3, argc - 3, hr_default_fs());
     }
     fprintf(stderr, "hururack: unknown command '%s'\n", cmd);
     usage(stderr);

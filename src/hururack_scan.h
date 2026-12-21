@@ -72,6 +72,11 @@ void hr_ctrl_range(const HrCtrl *c, int fs, float value, float *lo, float *hi);
 int hr_ctrl_is_log(const HrCtrl *c);
 int hr_ctrl_is_integer(const HrCtrl *c);
 
+/* Sample rate assumed for SAMPLE_RATE-hinted controls: $HURURACK_FS if it
+ * parses to a plausible audio rate, else 48000. The stored control values
+ * are scaled at this rate, so it should match the PipeWire graph rate. */
+int hr_default_fs(void);
+
 #ifdef __cplusplus
 }
 #endif
