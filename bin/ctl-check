@@ -100,6 +100,37 @@ expect 'clock.force-quantum 256' "$out" "latency pins the graph quantum live (dr
 echo "$out" | grep -q 'restarting PipeWire' && bad "latency restarted PipeWire" || ok "latency does not restart PipeWire"
 if "$ctl" latency banana >/dev/null 2>&1; then bad "latency banana was accepted"; else ok "latency rejects a non-numeric value"; fi
 
+# The live path with a stub pw-metadata (nothing here touches the session):
+# pw-metadata is in pipewire-utils, which a minimal image may not have, so the
+# real command shape is asserted against a log instead of the session.
+mkdir -p "$tmp/fakebin"
+cat > "$tmp/fakebin/pw-metadata" <<'PWMETAEOF'
+#!/bin/sh
+echo "$*" >> "${PWMETA_LOG:-/dev/null}"
+PWMETAEOF
+chmod +x "$tmp/fakebin/pw-metadata"
+export PWMETA_LOG="$tmp/pwmeta.log"
+: > "$PWMETA_LOG"
+out=$(HURURACK_CTL_DRYRUN=0 PATH="$tmp/fakebin:$PATH" "$ctl" latency 512 2>&1) || bad "live latency 512 failed: $out"
+expect 'settings 0 clock.force-quantum 512' "$(cat "$PWMETA_LOG")" "latency 512 runs pw-metadata with the frame value"
+expect 'pinned to 512 frames' "$out" "latency 512 reports the pinned quantum"
+out=$(HURURACK_CTL_DRYRUN=0 PATH="$tmp/fakebin:$PATH" "$ctl" latency auto 2>&1) || bad "live latency auto failed: $out"
+expect 'settings 0 clock.force-quantum 0' "$(cat "$PWMETA_LOG")" "latency auto releases the pin (0)"
+
+# No pw-metadata anywhere: say so, do not blame PipeWire. PATH with only the
+# few tools the script needs to start up (#! is /usr/bin/env bash).
+nolib="$tmp/nolib"
+mkdir -p "$nolib"
+for t in env bash dirname awk sed cat head grep mkdir rm printf; do
+    p=$(command -v "$t" 2>/dev/null || true)
+    [ -n "$p" ] && ln -sf "$p" "$nolib/$t"
+done
+if out=$(HURURACK_CTL_DRYRUN=0 PATH="$nolib" "$ctl" latency 256 2>&1); then
+    bad "latency reported success with no pw-metadata in PATH"
+else
+    expect 'pw-metadata not found' "$out" "latency names the missing pw-metadata instead of blaming PipeWire"
+fi
+
 # --- device selection: fake pactl on PATH for this section only ---
 mkdir -p "$tmp/fakebin"
 cat > "$tmp/fakebin/pactl" <<'PACTLEOF'
@@ -156,6 +187,28 @@ if "$ctl" output alsa_output.nope >/dev/null 2>&1; then
 else
     ok "output refuses a sink that pactl does not list"
 fi
+# Source-mode mute has to find the rack.playback node id on a host that has no
+# pw-dump (pipewire-utils is not part of a minimal bootc image) and a wpctl
+# whose `inspect -n` is rejected (Fedora's WirePlumber 0.5.19): a stub wpctl
+# reproduces both and logs what it was asked, which is the evidence here.
+out=$("$ctl" input alsa_input.pci.hw-mic 2>&1) || bad "source-mode input switch failed: $out"
+cat > "$tmp/fakebin/wpctl" <<'WPCTLEOF'
+#!/bin/sh
+echo "$*" >> "${WPCTL_LOG:-/dev/null}"
+case "$*" in
+"inspect -n rack.playback") echo "Error: Unknown option -n" >&2; exit 1 ;;
+"status -n") printf 'Audio\n  |-- Sinks:\n  |      60. dryrun.sink [vol: 1.00]\n  |\n  `-- Streams:\n         77. rack.playback [vol: 1.00]\n' ;;
+*) exit 0 ;;
+esac
+WPCTLEOF
+chmod +x "$tmp/fakebin/wpctl"
+export WPCTL_LOG="$tmp/wpctl.log"
+: > "$WPCTL_LOG"
+out=$(HURURACK_CTL_DRYRUN=0 "$ctl" bypass 2>&1) || bad "source-mode bypass failed: $out"
+expect 'bypassed: rack output muted' "$out" "source-mode bypass reports the muted output"
+expect 'set-mute 77 1' "$(cat "$WPCTL_LOG")" "source-mode bypass resolves rack.playback through 'wpctl status -n' and mutes that id"
+reject 'Unknown option' "$out" "source-mode bypass does not depend on 'wpctl inspect -n'"
+
 out=$("$ctl" off 2>&1) || bad "off failed: $out"
 [ -f "$conf" ] && bad "off left the config behind"
 [ -f "$conf" ] || ok "off removes the config"

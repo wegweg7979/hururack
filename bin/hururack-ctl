@@ -226,14 +226,32 @@ validate_device() {
         || die "no $kind entry named '$name' (see: hururack-ctl $kind)"
 }
 
-# Numeric PipeWire id of the rack.playback node (source mode). wpctl -n
-# (WirePlumber >= 0.5) resolves by node.name; fall back to scanning pw-dump
-# for the node's id (id precedes props in every dumped object).
+# Numeric id of the node named $1 from `wpctl status -n`, which prints one
+# line per node as "  <id>. <node.name> [vol: ...]" (a leading "* " marks the
+# default). wpctl is a client of the session manager, so this is the one
+# listing that exists on every WirePlumber install.
+status_node_id() {
+    wpctl status -n 2>/dev/null | awk -v want="$1" '
+        { line = $0
+          sub(/^[^0-9]*/, "", line)              # strip tree glyphs and the * marker
+          if (line !~ /^[0-9]+\. /) next
+          id = line; sub(/\..*/, "", id)
+          rest = line; sub(/^[0-9]+\. /, "", rest); sub(/[ \t].*/, "", rest)
+          if (rest == want) { print id; exit } }'
+}
+
+# Numeric PipeWire id of the rack.playback node (source mode). Three routes,
+# because no single one is universally available: `wpctl inspect -n NAME`
+# (WirePlumber's -n is a status/nick flag, and Fedora's 0.5.19 rejects it on
+# inspect), the `wpctl status -n` listing, and pw-dump (from pipewire-utils,
+# which a minimal bootc image does not have at all — then this route is not
+# an option, not a failure).
 playback_id() {
     local id
     id=$(wpctl inspect -n rack.playback 2>/dev/null | sed -n 's/^id \([0-9][0-9]*\),.*/\1/p' | head -n 1)
-    [ -n "$id" ] && { printf '%s' "$id"; return 0; }
-    pw-dump 2>/dev/null | awk '/"id":/ { v = $0; gsub(/[^0-9]/, "", v); id = v } /"node\.name": "rack\.playback"/ { print id; exit }'
+    [ -n "$id" ] || id=$(status_node_id rack.playback)
+    [ -n "$id" ] || id=$(pw-dump 2>/dev/null | awk '/"id":/ { v = $0; gsub(/[^0-9]/, "", v); id = v } /"node\.name": "rack\.playback"/ { print id; exit }')
+    [ -n "$id" ] && printf '%s' "$id"
 }
 
 # Mute ($1=1) or unmute ($1=0) the processed output — the source-mode
@@ -384,6 +402,11 @@ latency_cmd() {
             fi
             ;;
     esac
+    # pw-metadata ships in pipewire-utils, which a minimal bootc image does not
+    # carry; saying so beats "is PipeWire running?" when it plainly is.
+    if [ "$DRYRUN" != 1 ] && ! command -v pw-metadata >/dev/null 2>&1; then
+        die "pw-metadata not found (package pipewire-utils) — no live quantum pin on this image; the persistent equivalent is HURURACK_LATENCY=FRAMES at emit time"
+    fi
     session_cmd pw-metadata -n settings 0 clock.force-quantum "$frames" \
         || die "could not set clock.force-quantum (is PipeWire running?)"
     if [ "$frames" -gt 0 ]; then

@@ -99,11 +99,22 @@ bash bin/gui-test           # Qt tests + offscreen window render
   with `HURURACK_LATENCY=0`. Smaller is not free: every block must finish
   its DSP inside one quantum, so heavy chains (oversampling, convolution,
   many CPU-hungry slots) can xrun at 256 where 512/1024 would be clean.
+- **Source-mode bypass needs the node id.** With an input selected there is
+  no default-sink routing to move, so bypass mutes `rack.playback` by id.
+  The id comes from `wpctl status -n` (then `wpctl inspect -n`, then
+  `pw-dump` when it exists) — `wpctl inspect` takes an id only in WirePlumber
+  0.5.x, and `pw-dump` belongs to `pipewire-utils`, which a minimal bootc
+  image does not carry. On a host where none of the three works, source-mode
+  `use`/`bypass` fail with "rack.playback node not found" instead of
+  silently doing nothing.
 - **Live quantum pin** (`hururack-ctl latency 256` / `latency auto`): sets
   `clock.force-quantum` in PipeWire's settings metadata
   (`pw-metadata -n settings`), session-wide and immediate, cleared by
   `latency auto` or a PipeWire restart. Useful to A/B a quantum without
-  re-emitting the chain; it also applies while bypassed.
+  re-emitting the chain; it also applies while bypassed. It needs
+  `pw-metadata` (`pipewire-utils`) — on an image without it the command says
+  which package is missing, and `HURURACK_LATENCY` at emit time is the
+  persistent way to set the quantum instead.
 
 ## Input and output selection
 
@@ -196,8 +207,10 @@ hururack-gui --status
   sink, source-mode `use`/`bypass` as output mute/unmute, `output`
   retargeting playback, `input system` restoring sink mode, re-selecting
   the current input/output not restarting, unlisted names refused, and a
-  selection made while the chain is off only recorded, never installed);
-  porcelain
+  selection made while the chain is off only recorded, never installed;
+  source-mode mute resolving `rack.playback` through `wpctl status -n`
+  with a stub wpctl that rejects `inspect -n`, so the id resolution works
+  on an image with no pw-dump); porcelain
   reports `bypassed=` and `input=`; refuses while an individual sink chain
   exists; refuses an empty rack; `--no-restart`; unknown option.
 - `bin/chain-check`: private PipeWire host (own runtime dir) with the emitted
