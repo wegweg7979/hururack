@@ -90,15 +90,18 @@ bash bin/gui-test           # Qt tests + offscreen window render
   the same instant way; `off` remains the full uninstall, with its restart.
   Streams a player pinned to `rack.sink` by name in another tool stay
   pinned there; the default-sink route and all unpinned streams go direct.
-- **Persistent low latency (requested)**: the emitted chain ends ask for
+- **Persistent low latency**: the emitted chain ends ask for
   `node.latency = "<frames>/<fs>"` (default `256/48000`, ~5.3 ms versus
-  PipeWire's 1024-frame/21 ms default). It is a request, not a guarantee:
-  the *driver* owns the quantum, and a private-host probe with a null-sink
-  driver kept 1024 with the request present, so confirm what actually
-  happened — `pw-top`'s QUANT column, or `keep quantum:<n>` in the daemon's
-  own debug log (`PIPEWIRE_DEBUG=4`), read while audio is flowing. Tune with
-  `HURURACK_LATENCY=512 hururack-ctl on` (re-emit) or disable the request
-  with `HURURACK_LATENCY=0`. Smaller is not free: every block must finish
+  PipeWire's 1024-frame/21 ms default). Measured in a private-host A/B (five
+  slots, null-sink monitor tap, feeder running): the live graph followed the
+  request — the daemon logged `new quantum:1024->256`, and with
+  `HURURACK_LATENCY=0` no quantum change at all. The *driver* still owns the
+  quantum, and this has not been measured on the live ALSA/RAOP graph, so
+  read it back when it matters: `pw-top`'s QUANT column, or
+  `keep quantum:<n>` / `new quantum:` in the daemon's own log
+  (`PIPEWIRE_DEBUG=4`). Tune the request with
+  `HURURACK_LATENCY=512 hururack-ctl on` (re-emit) or disable it with
+  `HURURACK_LATENCY=0`. Smaller is not free: every block must finish
   its DSP inside one quantum, so heavy chains (oversampling, convolution,
   many CPU-hungry slots) can xrun at 256 where 512/1024 would be clean.
 - **Source-mode bypass needs the node id.** With an input selected there is
