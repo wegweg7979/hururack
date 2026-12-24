@@ -42,7 +42,7 @@ ApplicationWindow {
                     color: theme.accent
                 }
                 Text {
-                    text: "system audio → rack.sink → slots in order → hardware sink"
+                    text: "input → slots in order → output"
                     font.family: theme.fontFamily
                     font.pixelSize: 11
                     color: theme.muted
@@ -322,15 +322,149 @@ ApplicationWindow {
         // ---------------- footer ----------------
         Rectangle {
             Layout.fillWidth: true
-            Layout.preferredHeight: 36
+            Layout.preferredHeight: 68
             color: theme.darkerBackground
             border.color: theme.lighterBackground
             border.width: 1
-            RowLayout {
+            ColumnLayout {
                 anchors.fill: parent
-                anchors.leftMargin: 12
-                anchors.rightMargin: 12
-                spacing: 12
+                spacing: 0
+
+                // ---------------- device row ----------------
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 32
+                    Layout.leftMargin: 12
+                    Layout.rightMargin: 12
+                    spacing: 8
+                    Text {
+                        text: "in"
+                        font.family: theme.fontFamily
+                        font.pixelSize: 11
+                        color: theme.muted
+                    }
+                    ComboBox {
+                        id: inputPicker
+                        objectName: "inputPicker"
+                        Layout.preferredWidth: 250
+                        model: rack.inputLabels
+                        // The widget writes currentIndex itself on activation,
+                        // which kills a plain `currentIndex:` binding — then a
+                        // failed switch (or a change made from the CLI) could
+                        // never be reflected back. A Binding object survives
+                        // that write, so the picker keeps tracking the model.
+                        Binding {
+                            target: inputPicker
+                            property: "currentIndex"
+                            value: rack.inputIndex
+                            restoreMode: Binding.RestoreNone
+                        }
+                        onActivated: rack.setInputIndex(currentIndex)
+                        font.family: theme.fontFamily
+                        font.pixelSize: 12
+                        background: Rectangle {
+                            color: theme.lighterBackground
+                            radius: 3
+                            border.color: theme.muted
+                        }
+                        contentItem: Text {
+                            leftPadding: 8
+                            verticalAlignment: Text.AlignVCenter
+                            text: inputPicker.displayText
+                            font.family: theme.fontFamily
+                            font.pixelSize: 12
+                            color: theme.brightForeground
+                            elide: Text.ElideRight
+                        }
+                        popup: Popup {
+                            y: inputPicker.height
+                            width: inputPicker.width
+                            padding: 1
+                            background: Rectangle { color: theme.darkBackground; border.color: theme.muted }
+                            contentItem: ListView {
+                                implicitHeight: Math.min(360, contentHeight)
+                                clip: true
+                                model: inputPicker.delegateModel
+                                currentIndex: inputPicker.highlightedIndex
+                                ScrollIndicator.vertical: ScrollIndicator {}
+                            }
+                        }
+                    }
+                    Text {
+                        text: "out"
+                        font.family: theme.fontFamily
+                        font.pixelSize: 11
+                        color: theme.muted
+                    }
+                    ComboBox {
+                        id: outputPicker
+                        objectName: "outputPicker"
+                        Layout.preferredWidth: 250
+                        model: rack.outputLabels
+                        Binding {
+                            target: outputPicker
+                            property: "currentIndex"
+                            value: rack.outputIndex
+                            restoreMode: Binding.RestoreNone
+                        }
+                        onActivated: rack.setOutputIndex(currentIndex)
+                        font.family: theme.fontFamily
+                        font.pixelSize: 12
+                        background: Rectangle {
+                            color: theme.lighterBackground
+                            radius: 3
+                            border.color: theme.muted
+                        }
+                        contentItem: Text {
+                            leftPadding: 8
+                            verticalAlignment: Text.AlignVCenter
+                            text: outputPicker.displayText
+                            font.family: theme.fontFamily
+                            font.pixelSize: 12
+                            color: theme.brightForeground
+                            elide: Text.ElideRight
+                        }
+                        popup: Popup {
+                            y: outputPicker.height
+                            width: outputPicker.width
+                            padding: 1
+                            background: Rectangle { color: theme.darkBackground; border.color: theme.muted }
+                            contentItem: ListView {
+                                implicitHeight: Math.min(360, contentHeight)
+                                clip: true
+                                model: outputPicker.delegateModel
+                                currentIndex: outputPicker.highlightedIndex
+                                ScrollIndicator.vertical: ScrollIndicator {}
+                            }
+                        }
+                    }
+                    Rectangle {
+                        objectName: "devicesRefresh"
+                        width: 74; height: 24; radius: 3
+                        color: theme.lighterBackground
+                        Text {
+                            anchors.centerIn: parent
+                            text: "refresh"
+                            font.family: theme.fontFamily
+                            font.pixelSize: 11
+                            color: theme.foreground
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: rack.refreshDevices()
+                        }
+                    }
+                    Item { Layout.fillWidth: true }
+                }
+
+                // ---------------- chain row ----------------
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 32
+                    Layout.leftMargin: 12
+                    Layout.rightMargin: 12
+                    spacing: 12
 
                 Rectangle {
                     id: chainButton
@@ -352,6 +486,26 @@ ApplicationWindow {
                     }
                 }
                 Rectangle {
+                    id: bypassButton
+                    objectName: "bypassButton"
+                    visible: rack.chainOn
+                    width: 104; height: 24; radius: 3
+                    color: rack.bypassed ? theme.yellow : theme.lighterBackground
+                    opacity: rack.chainBusy ? 0.6 : 1
+                    Text {
+                        anchors.centerIn: parent
+                        text: "bypass: " + (rack.bypassed ? "on" : "off")
+                        font.family: theme.fontFamily
+                        font.pixelSize: 11
+                        color: rack.bypassed ? theme.darkBackground : theme.foreground
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: rack.toggleBypass()
+                    }
+                }
+                Rectangle {
                     objectName: "applyButton"
                     visible: rack.dirty
                     width: 118; height: 24; radius: 3
@@ -370,21 +524,28 @@ ApplicationWindow {
                     }
                 }
                 Text {
-                    text: rack.chainOn ? "● chain live (rack.sink)" : "○ chain idle"
+                    text: !rack.chainOn
+                        ? "○ chain idle"
+                        : (rack.bypassed
+                            ? "● bypassed — direct to hardware"
+                            : (rack.inputRaw === "system"
+                                ? "● chain live (rack.sink)"
+                                : "● chain live — tapping " + rack.input))
                     font.family: theme.fontFamily
                     font.pixelSize: 11
-                    color: rack.chainOn ? theme.green : theme.muted
+                    color: rack.chainOn ? (rack.bypassed ? theme.yellow : theme.green) : theme.muted
                 }
                 Item { Layout.fillWidth: true }
                 Text {
                     text: rack.status !== ""
                         ? rack.status
-                        : "add LADSPA plugins above · chain on sinks system audio through the rack"
+                        : "add LADSPA plugins above · pick input/output above (changes restart the chain)"
                     elide: Text.ElideRight
                     font.family: theme.fontFamily
                     font.pixelSize: 11
                     color: theme.muted
                     Layout.maximumWidth: 520
+                }
                 }
             }
         }

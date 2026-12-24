@@ -209,6 +209,62 @@ int main(void)
     check(hr_default_fs() == 48000, "hr_default_fs falls back to 48000 on garbage");
     unsetenv("HURURACK_FS");
 
+    /* ---- latency selection: $HURURACK_LATENCY frames (default 256, 0 = off) ---- */
+    unsetenv("HURURACK_LATENCY");
+    check(hr_latency_frames() == 256, "hr_latency_frames defaults to 256 frames");
+    setenv("HURURACK_LATENCY", "512", 1);
+    check(hr_latency_frames() == 512, "hr_latency_frames honours HURURACK_LATENCY");
+    setenv("HURURACK_LATENCY", "0", 1);
+    check(hr_latency_frames() == 0, "HURURACK_LATENCY=0 disables the latency request");
+    setenv("HURURACK_LATENCY", "garbage", 1);
+    check(hr_latency_frames() == 256, "hr_latency_frames falls back to 256 on garbage");
+    setenv("HURURACK_LATENCY", "16", 1);
+    check(hr_latency_frames() == 256, "hr_latency_frames rejects implausibly small values");
+
+    unsetenv("HURURACK_LATENCY");
+    reset_file(f);
+    check(hr_emit_conf(f, &r3, "hw.sink", err, sizeof(err)) == 0,
+          "emit renders with the default latency request");
+    slurp(f, out, 65536);
+    int lat_lines = 0;
+    for (const char *p = out; (p = strstr(p, "node.latency")) != NULL; ++p) ++lat_lines;
+    check(lat_lines == 2 && strstr(out, "\"256/48000\"") != NULL,
+          "both chain ends request node.latency 256/48000 by default");
+    setenv("HURURACK_LATENCY", "0", 1);
+    reset_file(f);
+    check(hr_emit_conf(f, &r3, "hw.sink", err, sizeof(err)) == 0 &&
+          (slurp(f, out, 65536), strstr(out, "node.latency") == NULL),
+          "HURURACK_LATENCY=0 emits no node.latency (PipeWire default quantum)");
+    setenv("HURURACK_LATENCY", "512", 1);
+    setenv("HURURACK_FS", "44100", 1);
+    reset_file(f);
+    check(hr_emit_conf(f, &r3, "hw.sink", err, sizeof(err)) == 0 &&
+          (slurp(f, out, 65536), strstr(out, "\"512/44100\"") != NULL),
+          "latency request scales to HURURACK_FS (512/44100)");
+    unsetenv("HURURACK_LATENCY");
+    unsetenv("HURURACK_FS");
+
+    /* ---- input selection: source mode taps a source, no virtual sink ---- */
+    reset_file(f);
+    check(hr_emit_conf_ex(f, &r3, "hw.sink", "alsa_input.testmic", err, sizeof(err)) == 0 &&
+          (slurp(f, out, 65536), strstr(out, "target.object    = \"alsa_input.testmic\"") != NULL),
+          "source-input mode emits a capture target.object for the selected source");
+    slurp(f, out, 65536);
+    check(strstr(out, "node.name        = \"rack.capture\"") != NULL &&
+          strstr(out, "\"rack.sink\"") == NULL,
+          "source-input mode names the capture rack.capture and presents no rack.sink");
+    check(strstr(out, "node.target  = \"hw.sink\"") != NULL,
+          "source-input mode still pins playback to the output sink");
+    reset_file(f);
+    check(hr_emit_conf_ex(f, &r3, "hw.sink", "system", err, sizeof(err)) == 0 &&
+          (slurp(f, out, 65536), strstr(out, "\"rack.sink\"") != NULL &&
+           strstr(out, "target.object") == NULL),
+          "input=system is exactly the legacy virtual-sink mode");
+    reset_file(f);
+    check(hr_emit_conf_ex(f, &r3, "hw.sink", "we\"ird", err, sizeof(err)) == 0 &&
+          (slurp(f, out, 65536), strstr(out, "target.object    = \"we\\\"ird\"") != NULL),
+          "source names are escaped in the capture target");
+
     /* ---- hermetic fixture plugin ($HURURACK_FIXTURE_SO, tests/) ---- */
     const char *fix = getenv("HURURACK_FIXTURE_SO");
     if (fix && *fix) {

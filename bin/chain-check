@@ -92,6 +92,24 @@ n_out=$(grep -c "using port 3 ('Output R') as output 1" "$run/pw.log" || true)
 [ "$n_in" = 4 ] && ok "the four L-R plugins mapped in (4 nodes)" || bad "expected 4 'Input L as input 0' lines, got $n_in"
 [ "$n_out" = 4 ] && ok "the four L-R plugins mapped out (4 nodes)" || bad "expected 4 'Output R as output 1' lines, got $n_out"
 
+# The emitted chain requests a low node latency on both ends (256/48000).
+if grep -q 'node.latency.*256/48000' "$run/rack-emitted.conf"; then
+    ok "emitted config requests node.latency 256/48000"
+else
+    bad "emitted config is missing the node.latency request"
+fi
+
+# Source-input emission: a capture target and no virtual sink. (Not booted
+# here — the bare host has no source node to tap; the system-mode chain
+# above covers module loading, and rack_check covers the emission shape.)
+"$root/hururack" --emit-conf --input alsa_input.testmic > "$run/rack-source.conf"
+if grep -q 'target.object.*alsa_input.testmic' "$run/rack-source.conf" \
+   && ! grep -q '"rack.sink"' "$run/rack-source.conf"; then
+    ok "source-input emission taps the named source and presents no rack.sink"
+else
+    bad "source-input emission is wrong (target.object / rack.sink)"
+fi
+
 # Only the bare-daemon 'Host is down' error is tolerated.
 errs=$(grep -E '^\[E\]' "$run/pw.log" | grep -v "can't connect: Host is down" || true)
 if [ -n "$errs" ]; then

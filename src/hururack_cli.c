@@ -30,7 +30,8 @@ static void usage(FILE *out)
 {
     fprintf(out,
         "Usage: hururack COMMAND\n"
-        "  --emit-conf [--target NAME]   print the PipeWire filter-chain config\n"
+        "  --emit-conf [--target NAME] [--input NAME|system]\n"
+        "                                print the PipeWire filter-chain config\n"
         "  --available                   list stereo LADSPA plugins (label, name, path)\n"
         "  --list                        list rack slots in chain order\n"
         "  --slot-of LABEL               print the slot index of LABEL (exit 1 if absent)\n"
@@ -42,7 +43,9 @@ static void usage(FILE *out)
         "  move N up|down                reorder slot N\n"
         "  set N CTRL VALUE [CTRL VALUE ...]  set control(s) (index or name) on slot N\n"
         "  --version                     print the version\n"
-        "State file: $HURURACK_RACK or $XDG_CONFIG_HOME/hururack/rack.conf\n");
+        "State file: $HURURACK_RACK or $XDG_CONFIG_HOME/hururack/rack.conf\n"
+        "Latency: $HURURACK_LATENCY=FRAMES (node.latency request, default 256, "
+        "0 = PipeWire default)\n");
 }
 
 static int is_number(const char *s)
@@ -315,18 +318,21 @@ int main(int argc, char **argv)
         return cmd_describe(&r, n);
     }
     if (!strcmp(cmd, "--emit-conf")) {
-        const char *target = NULL;
+        const char *target = NULL, *input = NULL;
         for (int i = 2; i < argc; ++i) {
             if (!strcmp(argv[i], "--target")) {
                 if (i + 1 >= argc) { fprintf(stderr, "hururack: --target needs a value\n"); return 2; }
                 target = argv[++i];
+            } else if (!strcmp(argv[i], "--input")) {
+                if (i + 1 >= argc) { fprintf(stderr, "hururack: --input needs a value\n"); return 2; }
+                input = argv[++i];
             } else {
                 fprintf(stderr, "hururack: --emit-conf: unexpected argument '%s'\n", argv[i]);
                 return 2;
             }
         }
         char err[256] = "";
-        if (hr_emit_conf(stdout, &r, target, err, sizeof(err)) != 0) {
+        if (hr_emit_conf_ex(stdout, &r, target, input, err, sizeof(err)) != 0) {
             fprintf(stderr, "hururack: %s\n", err);
             return 1;
         }

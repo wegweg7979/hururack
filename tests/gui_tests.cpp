@@ -139,9 +139,15 @@ void GuiTests::chainToggleDryRun()
     s.write("#!/bin/sh\n"
             "conf=\"$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/90-hururack-sink.conf\"\n"
             "case \"$1\" in\n"
-            "  status) if [ \"$2\" = \"--porcelain\" ]; then if [ -f \"$conf\" ]; then echo \"chain_on=1\"; else echo \"chain_on=0\"; fi; elif [ -f \"$conf\" ]; then echo \"conf:     $conf\"; else echo \"conf:     (none)\"; fi ;;\n"
-            "  on) mkdir -p \"$(dirname \"$conf\")\"; echo x > \"$conf\"; echo \"hururack chain enabled\" ;;\n"
-            "  off) rm -f \"$conf\"; echo \"removed hururack config\" ;;\n"
+            "  status) byp=0; [ -f \"$(dirname \"$conf\")/bypassed.marker\" ] && byp=1; inp=system; [ -f \"$(dirname \"$conf\")/input.marker\" ] && inp=$(cat \"$(dirname \"$conf\")/input.marker\"); if [ \"$2\" = \"--porcelain\" ]; then if [ -f \"$conf\" ]; then echo \"chain_on=1\"; else echo \"chain_on=0\"; fi; echo \"bypassed=$byp\"; echo \"input=$inp\"; echo \"target=dryrun.sink\"; elif [ -f \"$conf\" ]; then echo \"conf:     $conf\"; else echo \"conf:     (none)\"; fi ;;\n"
+            "  sources) printf 'alsa_input.pci.hw-mic\\tBuilt-in Microphone\\n' ;;\n"
+            "  sinks) printf 'dryrun.sink\\tDry-run Sink\\n' ;;\n"
+            "  input) mkdir -p \"$(dirname \"$conf\")\"; printf '%s' \"$2\" > \"$(dirname \"$conf\")/input.marker\"; echo \"input -> $2 (chain restarting)\" ;;\n"
+            "  output) echo \"output -> $2 (chain restarting)\" ;;\n"
+            "  on) mkdir -p \"$(dirname \"$conf\")\"; rm -f \"$(dirname \"$conf\")/bypassed.marker\"; echo x > \"$conf\"; echo \"hururack chain enabled\" ;;\n"
+            "  off) rm -f \"$conf\" \"$(dirname \"$conf\")/bypassed.marker\"; echo \"removed hururack config\" ;;\n"
+            "  bypass) mkdir -p \"$(dirname \"$conf\")\"; touch \"$(dirname \"$conf\")/bypassed.marker\"; echo \"bypassed: all streams go straight to hardware\" ;;\n"
+            "  use) rm -f \"$(dirname \"$conf\")/bypassed.marker\"; echo \"default sink -> rack\" ;;\n"
             "  reload) echo \"rewrote chain\" ;;\n"
             "esac\n");
     s.close();
@@ -164,6 +170,31 @@ void GuiTests::chainToggleDryRun()
     rack.apply();
     QTRY_VERIFY_WITH_TIMEOUT(!rack.dirty() && !rack.chainBusy(), 3000);
     QVERIFY(rack.status().contains(QStringLiteral("rewrote chain")));
+
+    // true bypass: routing toggle, chain stays installed, no restart path
+    rack.toggleBypass();
+    QTRY_VERIFY_WITH_TIMEOUT(rack.bypassed() && rack.chainOn() && !rack.chainBusy(), 3000);
+    QVERIFY(rack.status().contains(QStringLiteral("bypassed: all streams")));
+    rack.toggleBypass();
+    QTRY_VERIFY_WITH_TIMEOUT(!rack.bypassed() && rack.chainOn() && !rack.chainBusy(), 3000);
+
+    // device pickers: lists arrive via `hururack-ctl sources|sinks`, and
+    // selecting an input goes through `hururack-ctl input <raw name>`
+    QTRY_VERIFY_WITH_TIMEOUT(rack.inputLabels().size() >= 2 && rack.outputLabels().size() >= 1, 3000);
+    QCOMPARE(rack.inputLabels().value(0), QStringLiteral("System audio (rack.sink)"));
+    QCOMPARE(rack.input(), QStringLiteral("System audio (rack.sink)"));
+    QCOMPARE(rack.inputIndex(), 0);
+    QCOMPARE(rack.inputRaw(), QStringLiteral("system"));
+    rack.setInputIndex(1);
+    QCOMPARE(rack.input(), QStringLiteral("Built-in Microphone"));
+    QCOMPARE(rack.inputIndex(), 1); // the ComboBox binds on this, not on the label
+    QCOMPARE(rack.inputRaw(), QStringLiteral("alsa_input.pci.hw-mic"));
+    QTRY_VERIFY_WITH_TIMEOUT(!rack.chainBusy(), 3000);
+    QVERIFY(rack.status().contains(QStringLiteral("input -> alsa_input.pci.hw-mic")));
+    rack.setInputIndex(0); // back to system mode
+    QTRY_VERIFY_WITH_TIMEOUT(!rack.chainBusy(), 3000);
+    QCOMPARE(rack.input(), QStringLiteral("System audio (rack.sink)"));
+    QCOMPARE(rack.inputIndex(), 0);
 
     rack.toggleChain();
     QTRY_VERIFY_WITH_TIMEOUT(!rack.chainOn() && !rack.chainBusy(), 3000);

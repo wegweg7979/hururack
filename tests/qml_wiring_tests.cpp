@@ -3,6 +3,7 @@
 #include <QtTest>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
+#include <QQmlExpression>
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QTemporaryDir>
@@ -63,10 +64,34 @@ void QmlWiringTests::rackControlsPresent()
     QVERIFY2(window, "Main.qml failed to load");
 
     QQuickItem *root = window->contentItem();
-    for (const char *name : {"addPicker", "addButton", "slotList", "chainButton", "applyButton"})
+    for (const char *name : {"addPicker", "addButton", "slotList", "chainButton", "bypassButton", "inputPicker", "outputPicker", "devicesRefresh", "applyButton"})
         QVERIFY2(findByName(root, QString::fromLatin1(name)), name);
     // demo has 3 slots; slot 1 (flexeq) has a Bypass control slider
     QVERIFY2(findByName(root, QStringLiteral("ctrl_1_0")), "flexeq control slider not found");
+    // The device pickers track the model through the Binding object (a plain
+    // currentIndex binding would be dead after the first activation), and the
+    // demo seed fills them without touching the host session.
+    QQuickItem *inPicker = findByName(root, QStringLiteral("inputPicker"));
+    QQuickItem *outPicker = findByName(root, QStringLiteral("outputPicker"));
+    QVERIFY2(inPicker && outPicker, "device pickers not found");
+    QCOMPARE(inPicker->property("count").toInt(), rack.inputLabels().size());
+    QCOMPARE(outPicker->property("count").toInt(), rack.outputLabels().size());
+    QCOMPARE(inPicker->property("currentIndex").toInt(), rack.inputIndex());
+    QCOMPARE(outPicker->property("currentIndex").toInt(), rack.outputIndex());
+    QVERIFY2(outPicker->property("count").toInt() > 0, "demo output picker is empty");
+    // Falsify the binding claim above: ComboBox writes currentIndex itself on
+    // activation, which kills a plain `currentIndex:` binding for good. A
+    // Binding object survives it, so the next devicesChanged re-syncs the
+    // picker to the model instead of leaving it stuck on the stale item.
+    // The write goes through JS on purpose: that is what the ComboBox does on
+    // activation, and a JS assignment is what kills a `currentIndex:` binding.
+    // (A C++ setProperty does not reproduce it — the test would pass either
+    // way, which is exactly the trap.)
+    QQmlExpression assign(engine.rootContext(), inPicker, QStringLiteral("currentIndex = 2"));
+    assign.evaluate();
+    QCOMPARE(inPicker->property("currentIndex").toInt(), 2);
+    rack.refreshDevices();  // demo mode: re-seeds the lists, emits devicesChanged
+    QCOMPARE(inPicker->property("currentIndex").toInt(), rack.inputIndex());
     QVERIFY2(findByName(root, QStringLiteral("remove_1")), "remove button for slot 1 not found");
 }
 

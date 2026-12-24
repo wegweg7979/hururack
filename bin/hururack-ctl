@@ -2,9 +2,14 @@
 # hururack-ctl - manage the hururack PipeWire chain (one virtual sink whose
 # filter graph is the rack slots in order: s0 -> s1 -> ...).
 #
-#   hururack-ctl on [--target NAME] [--no-restart]
+#   hururack-ctl on [--target NAME] [--input NAME|system] [--no-restart]
 #   hururack-ctl off
-#   hururack-ctl use | unuse         # route (or stop routing) the default sink
+#   hururack-ctl sources|sinks       # list selectable input sources / output sinks
+#   hururack-ctl input [NAME|system] # show/select the rack input source
+#   hururack-ctl output [NAME]       # show/select the rack output sink (retarget)
+#   hururack-ctl bypass              # true bypass: route around rack.sink (no restart)
+#   hururack-ctl use | unuse         # route through / around the rack (no restart)
+#   hururack-ctl latency FRAMES|auto # pin/release the graph quantum live
 #   hururack-ctl retarget [--target NAME]
 #   hururack-ctl reload              # rewrite config + restart (after state edits)
 #   hururack-ctl status
@@ -19,6 +24,20 @@
 # static in the config, so that is the only way to change the node list. Our
 # own plugins (hurusat/flexeq) keep their live controls in their own shared
 # mmap files, so editing presets in their windows needs no restart.
+#
+# Bypassing the rack needs no restart at all: routing the default sink (and
+# every playing stream) straight to the hardware sink leaves the installed
+# chain idle — its passive nodes receive nothing and do no work — while the
+# chain config stays in place for the next 'use'/'on'. 'off' (remove the
+# config) still restarts PipeWire.
+#
+# Input selection: by default ("system") the rack is a virtual sink that
+# system audio plays into. 'input NAME' instead taps one Pulse source (a
+# mic/line-in, or a sink's .monitor) straight into the chain and plays the
+# result to the output sink — the system default sink is then left alone.
+# Changing input or output rewrites the config and restarts PipeWire
+# (the capture/playback pins live in the emitted config); bypass stays
+# instant in both modes (source mode: the processed output is muted).
 #
 # HURURACK_CTL_DRYRUN=1 prints the session commands instead of running them.
 set -uo pipefail
@@ -47,9 +66,14 @@ usage() {
 hururack-ctl - manage the hururack PipeWire chain (one virtual sink whose
 filter graph is the rack slots in order: s0 -> s1 -> ...).
 
-  hururack-ctl on [--target NAME] [--no-restart]
+  hururack-ctl on [--target NAME] [--input NAME|system] [--no-restart]
   hururack-ctl off
-  hururack-ctl use | unuse         # route (or stop routing) the default sink
+  hururack-ctl sources|sinks       # list selectable input sources / output sinks
+  hururack-ctl input [NAME|system] # show/change the rack input (restarts to apply)
+  hururack-ctl output [NAME]       # show/change the rack output sink (alias: retarget)
+  hururack-ctl bypass              # true bypass: streams go straight to hardware (no restart)
+  hururack-ctl use | unuse         # route through / around the rack (no restart)
+  hururack-ctl latency FRAMES|auto # pin the graph quantum live, or release it with auto
   hururack-ctl retarget [--target NAME]
   hururack-ctl reload              # rewrite config + restart (after state edits)
   hururack-ctl status [--porcelain]
@@ -64,6 +88,22 @@ config and restart PipeWire when the chain is installed: the filter graph is
 static in the config, so that is the only way to change the node list. Our
 own plugins (hurusat/flexeq/huruverb) keep their live controls in their own
 shared mmap files, so editing presets in their windows needs no restart.
+
+Bypass and latency never restart PipeWire: bypass moves the default sink and
+all playing streams to the hardware sink (the installed chain goes idle; in
+source-input mode it mutes the processed output instead), latency pins
+clock.force-quantum in the settings metadata for this session. Input and
+output selection rewrite the emitted config (capture target.object /
+playback node.target) and restart PipeWire to apply, like retarget.
+
+Input "system" is the virtual rack.sink (all system audio). Any other input
+name is a Pulse source node.name (see 'sources'): a mic/line-in feeds the
+rack and the result plays to the output sink, or a sink monitor taps that
+sink's audio through the rack to the output sink. Monitoring a sink's
+monitor while also hearing that sink directly doubles the audio — pick
+the output sink to be where you actually want to hear the processed copy.
+The chain itself requests a low quantum persistently via node.latency
+($HURURACK_LATENCY frames at emit time, default 256; see hururack --emit-conf).
 
 HURURACK_CTL_DRYRUN=1 prints the session commands instead of running them.
 EOF
@@ -146,24 +186,101 @@ other_chains() {
     printf '%s' "${out# }"
 }
 
+# Current rack input: "system" (the rack.sink virtual sink, the default) or
+# a Pulse source node.name whose audio the capture stream taps.
+cur_input() {
+    local v
+    v=$(cat "$STATE_DIR/input" 2>/dev/null)
+    [ -n "$v" ] && printf '%s' "$v" || printf 'system'
+}
+
+# List selectable devices as "name<TAB>description" lines from pactl.
+# The rack's own nodes are excluded (tapping rack.sink.monitor would loop
+# the chain's output back into itself).
+list_devices() {
+    local kind="$1"
+    pactl list "$kind" 2>/dev/null | awk '
+        function emit() {
+            if (name != "" && name !~ /^(rack|hururack)\./)
+                print name "\t" (desc != "" ? desc : name)
+            name = ""; desc = ""
+        }
+        /^(Source|Sink) #[0-9]/ { emit() }
+        match($0, /Name: /) { name = substr($0, RSTART + 6) }
+        match($0, /Description: /) { desc = substr($0, RSTART + 13) }
+        /^$/ { emit() }
+        END { emit() }
+    '
+}
+
+# Die unless $2 names a device of kind $1 ("sources"/"sinks") that pactl
+# currently lists. A dry run validates too — listing is read-only — so a
+# typo'd name is refused before anything is written or restarted; when the
+# listing is empty (no server, no pactl) there is nothing to check against
+# and the selection is taken on trust.
+validate_device() {
+    local kind="$1" name="$2" list
+    list=$(list_devices "$kind")
+    [ -n "$list" ] || return 0
+    printf '%s\n' "$list" | awk -F '\t' -v n="$name" '$1 == n { found = 1 } END { exit !found }' \
+        || die "no $kind entry named '$name' (see: hururack-ctl $kind)"
+}
+
+# Numeric PipeWire id of the rack.playback node (source mode). wpctl -n
+# (WirePlumber >= 0.5) resolves by node.name; fall back to scanning pw-dump
+# for the node's id (id precedes props in every dumped object).
+playback_id() {
+    local id
+    id=$(wpctl inspect -n rack.playback 2>/dev/null | sed -n 's/^id \([0-9][0-9]*\),.*/\1/p' | head -n 1)
+    [ -n "$id" ] && { printf '%s' "$id"; return 0; }
+    pw-dump 2>/dev/null | awk '/"id":/ { v = $0; gsub(/[^0-9]/, "", v); id = v } /"node\.name": "rack\.playback"/ { print id; exit }'
+}
+
+# Mute ($1=1) or unmute ($1=0) the processed output — the source-mode
+# bypass: the graph keeps running, but nothing reaches the output sink.
+mute_playback() {
+    local id
+    if [ "$DRYRUN" = 1 ]; then
+        session_cmd wpctl set-mute -n rack.playback "$1"
+        return 0
+    fi
+    id=$(playback_id)
+    [ -n "$id" ] || die "rack.playback node not found (is the chain installed in source mode?)"
+    wpctl set-mute "$id" "$1" >/dev/null || die "could not mute rack.playback"
+}
+
 write_conf() {
-    local target="$1"
+    local target="$1" input="$2"
+    [ -n "$input" ] || input=$(cur_input)
     if [ "$DRYRUN" = 1 ] && [ "${HURURACK_CTL_DRYRUN_WRITE:-0}" != 1 ]; then
-        echo "dry-run: would write $CONF with target $target"
+        echo "dry-run: would write $CONF with target $target input $input"
         echo "dry-run: would record target $target in $STATE_DIR/target"
+        echo "dry-run: would record input $input in $STATE_DIR/input"
         return 0
     fi
     mkdir -p "$CONF_DIR" "$STATE_DIR" || die "cannot create $CONF_DIR"
     # Emit beside the target and rename, so a failed emission (empty rack,
     # broken slot) leaves the previous working config in place.
     local tmp="$CONF.tmp.$$"
-    if ! "$BIN" --emit-conf --target "$target" > "$tmp"; then
+    if ! "$BIN" --emit-conf --target "$target" --input "$input" > "$tmp"; then
         rm -f "$tmp"
         die "could not emit rack config (empty rack or broken slot)"
     fi
     mv "$tmp" "$CONF" || { rm -f "$tmp"; die "could not install $CONF"; }
     echo "$target" > "$STATE_DIR/target"
+    printf '%s\n' "$input" > "$STATE_DIR/input"
     echo "wrote $CONF"
+}
+
+# Move every playing stream to sink id $1. This is what makes routing
+# changes (use/unuse/bypass) take effect on already-playing audio, not just
+# on streams started afterwards.
+move_inputs_to() {
+    local id="$1"
+    [ -n "$id" ] || return 0
+    pactl list short sink-inputs 2>/dev/null | awk '{print $1}' | while read -r i; do
+        session_cmd pactl move-sink-input "$i" "$id" >/dev/null 2>&1 || true
+    done
 }
 
 set_default_sink() {
@@ -185,9 +302,7 @@ set_default_sink() {
     else
         echo "warning: rack sink not found; audio not routed through it" >&2
     fi
-    pactl list short sink-inputs 2>/dev/null | awk '{print $1}' | while read -r i; do
-        session_cmd pactl move-sink-input "$i" "$id" >/dev/null 2>&1 || true
-    done
+    move_inputs_to "$id"
 }
 
 # wpctl set-default wants the numeric sink ID, not a node name; resolve it.
@@ -207,32 +322,137 @@ restore_default() {
     id=$(sink_id_of "$n")
     if [ -n "$id" ]; then
         wpctl set-default "$id" >/dev/null && echo "default sink -> $n (id $id)"
+        move_inputs_to "$id"
     else
         echo "warning: could not restore the default sink: '$n' is not in the graph" >&2
     fi
+    if [ "$(cur_input)" != system ]; then
+        # A stale source-mode mute must not survive a restart/reinstall
+        # (best effort: after 'off' the playback node legitimately is gone).
+        id=$(playback_id)
+        [ -n "$id" ] && wpctl set-mute "$id" 0 >/dev/null 2>&1 || true
+    fi
+}
+
+# True bypass: make the hardware sink the default and move every playing
+# stream onto it, leaving the rack config installed but idle. No samples go
+# near a LADSPA node (unlike a plugin's own Bypass control, which still runs
+# the graph), and PipeWire is not restarted — 'use' routes back the same way.
+# In source-input mode there is no default-sink routing to undo (the rack
+# never owned it), so bypass mutes the processed output instead; the
+# unprocessed source still reaches its own sink directly in monitor taps.
+bypass_cmd() {
+    if [ ! -f "$CONF" ]; then
+        echo "chain is not installed; audio already goes straight to the hardware sink"
+        return 0
+    fi
+    local target id
+    if [ "$(cur_input)" != system ]; then
+        mute_playback 1
+        echo "bypassed: rack output muted (source mode, input $(cur_input); no restart)"
+        return 0
+    fi
+    target=$(cat "$STATE_DIR/target" 2>/dev/null || hw_sink_name)
+    [ -n "$target" ] || die "no hardware sink recorded for the chain (run: hururack-ctl retarget)"
+    if [ "$DRYRUN" = 1 ]; then
+        session_cmd wpctl set-default "$target"
+        echo "bypassed: default sink -> $target (rack left installed, no restart)"
+        return 0
+    fi
+    id=$(sink_id_of "$target")
+    [ -n "$id" ] || die "hardware sink '$target' is not in the graph; not bypassing (streams would have nowhere to go)"
+    wpctl set-default "$id" >/dev/null && echo "default sink -> $target (id $id)"
+    move_inputs_to "$id"
+    echo "bypassed: all streams go straight to $target (no PipeWire restart)"
+}
+
+# Live quantum pin via the settings metadata (clock.force-quantum): takes
+# effect on the running graph immediately and is cleared by a PipeWire
+# restart. The persistent per-chain equivalent is the node.latency request
+# emitted into the config ($HURURACK_LATENCY); this pin applies session-wide,
+# including when the rack is bypassed.
+latency_cmd() {
+    local v="${1:-}" frames
+    case "$v" in
+        auto|off|default) frames=0 ;;
+        ''|*[!0-9]*) die "usage: hururack-ctl latency FRAMES|auto (e.g. latency 256)" ;;
+        *)
+            [ ${#v} -le 6 ] || die "latency $v out of range (auto, or 32..8192 frames)"
+            frames=$((10#$v))
+            if [ "$frames" -ne 0 ] && { [ "$frames" -lt 32 ] || [ "$frames" -gt 8192 ]; }; then
+                die "latency $v out of range (auto, or 32..8192 frames)"
+            fi
+            ;;
+    esac
+    session_cmd pw-metadata -n settings 0 clock.force-quantum "$frames" \
+        || die "could not set clock.force-quantum (is PipeWire running?)"
+    if [ "$frames" -gt 0 ]; then
+        local fs="${HURURACK_FS:-48000}" ms
+        case "$fs" in ''|*[!0-9]*) fs=48000 ;; esac
+        ms=$(awk -v f="$frames" -v r="$fs" 'BEGIN { printf "%.1f", f * 1000 / r }')
+        echo "graph quantum pinned to $frames frames (~${ms} ms at ${fs} Hz); 'latency auto' releases it"
+    else
+        echo "graph quantum released (auto) for this session; a PipeWire restart clears it too"
+    fi
+}
+
+# 1 when the chain is installed but bypassed: in system mode the default
+# sink is not the rack; in source mode the rack.playback output is muted.
+# Anything unknown reads as 0, never as bypassed.
+is_bypassed() {
+    [ -f "$CONF" ] || { echo 0; return; }
+    if [ "$(cur_input)" != system ]; then
+        local id vol
+        id=$(playback_id)
+        [ -n "$id" ] || { echo 0; return; }
+        vol=$(wpctl get-volume "$id" 2>/dev/null)
+        case "$vol" in *MUTED*) echo 1 ;; *) echo 0 ;; esac
+        return
+    fi
+    local def
+    def=$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\(.*\)"/\1/p')
+    case "$def" in rack*|'') echo 0 ;; *) echo 1 ;; esac
+}
+
+# Route audio after a restart applied a new config (or enabled the chain):
+# system mode makes rack.sink the default. Source mode has no rack.sink and
+# must leave the user's routing alone — except when switching from system
+# mode, where the default can still reference the now-absent rack.sink;
+# only then is the default restored to a real hardware sink.
+route_after_apply() {
+    local input="${1:-$(cur_input)}"
+    if [ "$input" = system ]; then
+        set_default_sink
+        return
+    fi
+    local def
+    def=$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\(.*\)"/\1/p')
+    case "$def" in rack*) restore_default ;; esac
 }
 
 # Apply the current state to a live chain: rewrite config, restart, re-route.
+# $1 optionally overrides the recorded input (the caller is changing it).
 apply_live() {
-    local target
+    local input="${1:-$(cur_input)}" target
     target=$(cat "$STATE_DIR/target" 2>/dev/null || hw_sink_name)
-    [ -n "$target" ] || die "no hardware sink recorded for the chain (run: hururack-ctl retarget)"
-    write_conf "$target"
+    [ -n "$target" ] || die "no hardware sink recorded for the chain (run: hururack-ctl output NAME)"
+    write_conf "$target" "$input"
     restart_pw
-    set_default_sink
+    route_after_apply "$input"
 }
 
 case "${1:-}" in
     --help|-h|help) usage; exit 0 ;;
 esac
 cmd=${1:-status}; shift || true
-target_opt="" norestart=0 porcelain=0
+target_opt="" input_opt="" norestart=0 porcelain=0
 args=()
 while [ $# -gt 0 ]; do
     case "$1" in
         # A missing value must die here: 'shift 2' with one arg left fails
         # without advancing, which used to spin this loop forever.
         --target) [ $# -ge 2 ] || die "--target needs a value"; target_opt="$2"; shift 2 ;;
+        --input) [ $# -ge 2 ] || die "--input needs a value"; input_opt="$2"; shift 2 ;;
         --no-restart) norestart=1; shift ;;
         --porcelain) porcelain=1; shift ;;
         --plugin) [ $# -ge 2 ] || die "--plugin needs a value"; args+=("--plugin" "$2"); shift 2 ;;
@@ -269,15 +489,27 @@ on)
         target=$(hw_sink_name)
         [ -n "$target" ] || die "no hardware sink found to attach to"
     fi
-    write_conf "$target"
+    [ -n "$target_opt" ] && validate_device sinks "$target"
+    input="$input_opt"
+    [ -n "$input" ] || input=$(cur_input)
+    [ "$input" = system ] || validate_device sources "$input"
+    write_conf "$target" "$input"
     if [ "$norestart" = 1 ]; then
         echo "config installed; it takes effect when PipeWire next starts"
-        echo "afterwards route audio with: hururack-ctl use"
+        if [ "$input" = system ]; then
+            echo "afterwards route audio with: hururack-ctl use"
+        else
+            echo "source mode: the default sink is left alone; the chain taps $input"
+        fi
         exit 0
     fi
     restart_pw
-    set_default_sink
-    echo "hururack chain enabled (target: $target)"
+    route_after_apply "$input"
+    if [ "$input" = system ]; then
+        echo "hururack chain enabled (target: $target)"
+    else
+        echo "hururack chain enabled (input: $input, output: $target)"
+    fi
     ;;
 off)
     if [ ! -f "$CONF" ]; then
@@ -287,7 +519,12 @@ off)
     rm -f "$CONF"
     echo "removed hururack config"
     restart_pw
-    restore_default
+    if [ "$(cur_input)" = system ]; then
+        restore_default
+    fi
+    # Source mode never owned the default sink, so it is left exactly as the
+    # user had it (the rack's nodes are gone with the config; the recorded
+    # input stays in state for the next 'on').
     ;;
 reload)
     need "$BIN"
@@ -297,23 +534,92 @@ reload)
         echo "chain not enabled; state stored — use 'hururack-ctl on'"
     fi
     ;;
+bypass)
+    bypass_cmd
+    ;;
+latency)
+    latency_cmd "${args[0]:-}"
+    ;;
 use)
-    if [ "$DRYRUN" != 1 ] && \
-       ! pactl list short sinks 2>/dev/null | awk '$2 ~ /^rack/ {found=1} END {exit !found}'; then
-        die "rack sink is not in the graph yet (restart PipeWire or log in again)"
+    if [ "$(cur_input)" != system ]; then
+        mute_playback 0
+        echo "rack output unmuted (source mode)"
+    else
+        if [ "$DRYRUN" != 1 ] && \
+           ! pactl list short sinks 2>/dev/null | awk '$2 ~ /^rack/ {found=1} END {exit !found}'; then
+            die "rack sink is not in the graph yet (restart PipeWire or log in again)"
+        fi
+        set_default_sink
     fi
-    set_default_sink
     ;;
 unuse)
-    restore_default
+    if [ "$(cur_input)" != system ]; then
+        mute_playback 1
+        echo "bypassed: rack output muted (source mode)"
+    else
+        restore_default
+    fi
     ;;
-retarget)
-    t="${target_opt:-$(hw_sink_name)}"
-    [ -n "$t" ] || die "no hardware sink found"
-    write_conf "$t"
-    restart_pw; set_default_sink
+sources)
+    command -v pactl >/dev/null 2>&1 || die "pactl not found (needed to list sources)"
+    list_devices sources
+    ;;
+sinks)
+    command -v pactl >/dev/null 2>&1 || die "pactl not found (needed to list sinks)"
+    list_devices sinks
+    ;;
+input)
+    sel="${args[0]:-}"
+    if [ -z "$sel" ]; then
+        echo "$(cur_input)"
+    else
+        [ "$sel" = system ] || validate_device sources "$sel"
+        if [ -f "$CONF" ]; then
+            if [ "$sel" = "$(cur_input)" ]; then
+                echo "input already $sel (no restart)"
+            else
+                echo "input -> $sel"
+                apply_live "$sel"
+            fi
+        else
+            mkdir -p "$STATE_DIR" || die "cannot create $STATE_DIR"
+            printf '%s\n' "$sel" > "$STATE_DIR/input" || die "could not record input $sel"
+            echo "input recorded: $sel (enable the chain with: hururack-ctl on)"
+        fi
+    fi
+    ;;
+output|retarget)
+    if [ -z "$target_opt" ] && [ -z "${args[0]:-}" ] && [ "$cmd" = "output" ]; then
+        # A bare `output` reports the recorded sink instead of selecting one.
+        cur_out=$(cat "$STATE_DIR/target" 2>/dev/null)
+        printf '%s\n' "${cur_out:-(unset)}"
+        exit 0
+    fi
+    # retarget (bare, no argument) keeps its historical fallback: the sink
+    # PipeWire reports as the hardware output right now.
+    t="${target_opt:-${args[0]:-}}"
+    [ -n "$t" ] || t=$(hw_sink_name)
+    [ -n "$t" ] || die "no output sink found (see: hururack-ctl sinks)"
+    validate_device sinks "$t"
+    if [ ! -f "$CONF" ]; then
+        # Chain not installed: record the choice and install nothing. Writing
+        # the config here used to enable the chain (and restart PipeWire)
+        # behind the caller's back — the window's pickers stay usable while
+        # the chain is idle.
+        mkdir -p "$STATE_DIR" || die "cannot create $STATE_DIR"
+        printf '%s\n' "$t" > "$STATE_DIR/target" || die "could not record output $t"
+        echo "output recorded: $t (enable the chain with: hururack-ctl on)"
+    elif [ "$t" = "$(cat "$STATE_DIR/target" 2>/dev/null)" ]; then
+        echo "output already $t (no restart)"
+    else
+        write_conf "$t" "$(cur_input)"
+        restart_pw
+        route_after_apply "$(cur_input)"
+        echo "output -> $t"
+    fi
     ;;
 status)
+    byp=$(is_bypassed)
     if [ "$porcelain" = 1 ]; then
         # Stable machine-readable form for the GUI; the human format
         # below is free to change, this one is a contract.
@@ -321,6 +627,8 @@ status)
         echo "conf=$conf_now"
         echo "target=$(cat "$STATE_DIR/target" 2>/dev/null || echo '')"
         echo "chain_on=$chain_on"
+        echo "bypassed=$byp"
+        echo "input=$(cur_input)"
         echo "others=$(other_chains)"
         echo "slots=$([ -x "$BIN" ] && $BIN --list 2>/dev/null | awk '$1 ~ /^[0-9]+$/ {n++} END {print n+0}')"
         exit 0
@@ -328,11 +636,13 @@ status)
     echo "binary:   $([ -x "$BIN" ] && echo "$BIN" || echo MISSING)"
     echo "conf:     $([ -f "$CONF" ] && echo "$CONF" || echo '(none)')"
     echo "target:   $(cat "$STATE_DIR/target" 2>/dev/null || echo '(unset)')"
+    echo "input:    $(cur_input)"
     echo "slots:    $([ -x "$BIN" ] && $BIN --list 2>/dev/null | tr '\n' ' ') "
     echo "others:   $(other_chains)"
     echo "nodes:    $(pactl list short sinks 2>/dev/null | awk '$2 ~ /^rack/ {printf "%s ", $2}')"
     echo "default:  $(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\(.*\)"/\1/p')"
     echo "routed:   $(case "$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\(.*\)"/\1/p')" in rack*) echo yes ;; *) echo no ;; esac)"
+    echo "bypassed: $([ "$byp" = 1 ] && echo yes || echo no)"
     ;;
 *)
     echo "hururack-ctl: unknown command '$cmd'" >&2

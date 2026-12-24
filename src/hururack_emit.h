@@ -16,6 +16,22 @@ extern "C" {
 int hr_emit_conf(FILE *out, const HrRack *r, const char *target,
                  char *err, size_t errn);
 
+/* As hr_emit_conf, with an explicit input selection:
+ *   NULL / "" / "system" — virtual-sink mode: apps play into rack.sink
+ *     (Audio/Sink capture), the chain presents rack.sink as the rack input.
+ *   anything else — a PipeWire source node.name (mic, sink monitor, ...):
+ *     the capture stream taps that source (target.object) and no virtual
+ *     sink is presented; playback still goes to `target`. */
+int hr_emit_conf_ex(FILE *out, const HrRack *r, const char *target,
+                    const char *input, char *err, size_t errn);
+
+/* Requested graph latency in frames for the chain ends (node.latency on
+ * capture/playback): $HURURACK_LATENCY if it parses as 0 or 32..8192,
+ * else 256. 0 means "emit no node.latency" (PipeWire's default quantum).
+ * The graph tries to run this quantum or smaller while the rack is active;
+ * at 48 kHz, 256 frames is ~5.3 ms instead of PipeWire's 1024-frame default. */
+int hr_latency_frames(void);
+
 #ifdef __cplusplus
 }
 #endif

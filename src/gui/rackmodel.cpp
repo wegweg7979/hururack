@@ -48,6 +48,7 @@ RackModel::RackModel(QObject *parent) : QObject(parent)
 
     reloadState();
     QTimer::singleShot(0, this, &RackModel::refreshChain);
+    refreshDevices();
 }
 
 RackModel::~RackModel()
@@ -59,6 +60,13 @@ RackModel::~RackModel()
         if (m_ctlProc->state() != QProcess::NotRunning) {
             m_ctlProc->kill();
             m_ctlProc->waitForFinished(500);
+        }
+    }
+    if (m_devProc) {
+        m_devProc->disconnect(this);
+        if (m_devProc->state() != QProcess::NotRunning) {
+            m_devProc->kill();
+            m_devProc->waitForFinished(500);
         }
     }
 }
@@ -287,6 +295,130 @@ void RackModel::toggleChain()
         runCtl(QStringLiteral("on"), QStringLiteral("enabling the rack chain — PipeWire restarts, audio drops ~2 s…"), false);
 }
 
+// True bypass: routing only, never a restart. The chain config stays
+// installed; streams go straight to the hardware sink until 'use'.
+void RackModel::toggleBypass()
+{
+    if (m_chainBusy || !m_chainOn) return;
+    if (m_bypassed)
+        runCtl(QStringLiteral("use"), QStringLiteral("routing audio back through the rack…"), false);
+    else
+        runCtl(QStringLiteral("bypass"), QStringLiteral("bypassing the rack — audio goes straight to hardware, no restart…"), false);
+}
+
+// Input/output selection, mirroring huruamp's footer pickers. Unlike
+// huruamp (a client process reconnecting its own streams), the rack's
+// capture/playback pins live in the emitted daemon config, so selecting a
+// device goes through hururack-ctl input/output and restarts PipeWire —
+// the busy text says so. The selection is applied optimistically; the
+// 3 s status poll (input=/target=) corrects it if the ctl command failed.
+void RackModel::setInputIndex(int index)
+{
+    // Only a running apply blocks a selection: the 3 s status poll also owns
+    // m_ctlProc, and gating on it dropped every click that landed on a poll
+    // (the ComboBox had already moved, so the choice silently reverted).
+    // runCtl takes m_ctlProc over; the poll's own handler then bails out.
+    if (m_chainBusy) return;
+    if (index < 0 || index >= m_inputRaws.size()) return;
+    const QString raw = m_inputRaws.value(index);
+    if (raw == m_inputRaw) return;
+    m_inputRaw = raw;
+    emit devicesChanged();
+    runCtl(QStringLiteral("input"),
+           QStringLiteral("switching rack input — PipeWire restarts, audio drops ~2 s…"),
+           false, QStringList{raw});
+}
+
+void RackModel::setOutputIndex(int index)
+{
+    if (m_chainBusy) return;
+    if (index < 0 || index >= m_outputRaws.size()) return;
+    const QString raw = m_outputRaws.value(index);
+    if (raw == m_outputRaw) return;
+    m_outputRaw = raw;
+    emit devicesChanged();
+    runCtl(QStringLiteral("output"),
+           QStringLiteral("switching rack output — PipeWire restarts, audio drops ~2 s…"),
+           false, QStringList{raw});
+}
+
+void RackModel::refreshDevices()
+{
+    if (m_devProc) return;
+    if (m_demo) {  // a demo render must not depend on this machine's session
+        seedDemoDevices();
+        return;
+    }
+    startDeviceFetch(true);
+}
+
+void RackModel::startDeviceFetch(bool sources)
+{
+    QProcess *p = new QProcess(this);
+    m_devProc = p;
+    connect(p, &QProcess::errorOccurred, this, [this, p, sources](QProcess::ProcessError) {
+        if (m_devProc == p) m_devProc = nullptr;
+        p->deleteLater();
+        if (sources) {
+            startDeviceFetch(false);
+        } else {
+            setStatus(QStringLiteral("no device list — hururack-ctl sources/sinks failed"));
+        }
+    });
+    connect(p, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+            this, [this, p, sources](int rc, QProcess::ExitStatus) {
+        if (m_devProc != p) { p->deleteLater(); return; }
+        m_devProc = nullptr;
+        if (rc == 0)
+            parseDevices(sources, QString::fromLocal8Bit(p->readAllStandardOutput()));
+        p->deleteLater();
+        if (sources) startDeviceFetch(false);
+    });
+    p->start(QStringLiteral("hururack-ctl"),
+             QStringList{sources ? QStringLiteral("sources") : QStringLiteral("sinks")});
+}
+
+// `hururack-ctl sources|sinks` prints "name<TAB>description" per line.
+void RackModel::parseDevices(bool sources, const QString &out)
+{
+    QStringList raws;
+    QStringList labels;
+    if (sources) {
+        raws << QStringLiteral("system");
+        labels << QStringLiteral("System audio (rack.sink)");
+    }
+    const QStringList lines = out.split(QLatin1Char('\n'));
+    for (const QString &line : lines) {
+        const QStringList parts = line.split(QLatin1Char('\t'));
+        if (parts.isEmpty()) continue;
+        const QString name = parts.value(0).trimmed();
+        if (name.isEmpty()) continue;
+        const QString desc = parts.value(1).trimmed();
+        raws << name;
+        labels << (desc.isEmpty() ? name : desc);
+    }
+    // Keep a selection that is no longer listed (unplugged mic, renamed
+    // sink) in the list, marked, instead of silently falling back to entry 0
+    // — otherwise the picker claims "System audio" while the chain is still
+    // tapping the missing device.
+    if (sources) {
+        if (!raws.contains(m_inputRaw)) {
+            raws << m_inputRaw;
+            labels << m_inputRaw + QStringLiteral(" (not present)");
+        }
+        m_inputRaws = raws;
+        m_inputLabels = labels;
+    } else {
+        if (!m_outputRaw.isEmpty() && !raws.contains(m_outputRaw)) {
+            raws << m_outputRaw;
+            labels << m_outputRaw + QStringLiteral(" (not present)");
+        }
+        m_outputRaws = raws;
+        m_outputLabels = labels;
+    }
+    emit devicesChanged();
+}
+
 void RackModel::openEditor(int slot)
 {
     if (slot < 0 || slot >= m_rack.count) return;
@@ -306,7 +438,8 @@ void RackModel::openEditor(int slot)
         setStatus(QStringLiteral("opened %1 (edits there go live through its shared file)").arg(prog));
 }
 
-void RackModel::runCtl(const QString &action, const QString &busyText, bool structural)
+void RackModel::runCtl(const QString &action, const QString &busyText, bool structural,
+                       const QStringList &args)
 {
     if (m_chainBusy) return;
     m_chainBusy = true;
@@ -327,7 +460,7 @@ void RackModel::runCtl(const QString &action, const QString &busyText, bool stru
         QTimer::singleShot(1200, this, &RackModel::refreshChain);
         Q_UNUSED(structural);
     });
-    p->start(QStringLiteral("hururack-ctl"), QStringList{action});
+    p->start(QStringLiteral("hururack-ctl"), QStringList{action} + args);
 }
 
 void RackModel::finishCtl(QProcess *p, int rc, const QString &action)
@@ -340,9 +473,13 @@ void RackModel::finishCtl(QProcess *p, int rc, const QString &action)
     m_ctlProc = nullptr;
     m_chainBusy = false;
     if (action == QLatin1String("on")) {
-        if (rc == 0) m_chainOn = true;
+        if (rc == 0) { m_chainOn = true; m_bypassed = false; }
     } else if (action == QLatin1String("off")) {
-        if (rc == 0) m_chainOn = false;
+        if (rc == 0) { m_chainOn = false; m_bypassed = false; }
+    } else if (action == QLatin1String("bypass")) {
+        if (rc == 0) m_bypassed = true;
+    } else if (action == QLatin1String("use")) {
+        if (rc == 0) m_bypassed = false;
     } else if (action == QLatin1String("reload") && rc != 0) {
         /* chain stays whatever it was; the status line tells the story */
     }
@@ -381,14 +518,28 @@ void RackModel::refreshChain()
     connect(p, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
             this, [this, p](int, QProcess::ExitStatus) {
         bool on = false;
+        bool byp = false;
+        QString inp;
+        QString tgt;
         const QString out = QString::fromLocal8Bit(p->readAllStandardOutput());
         for (const QString &line : out.split(QLatin1Char('\n'))) {
             if (line.startsWith(QLatin1String("chain_on=1")))
                 on = true;
+            if (line.startsWith(QLatin1String("bypassed=1")))
+                byp = true;
+            if (line.startsWith(QLatin1String("input=")))
+                inp = line.mid(6).trimmed();
+            if (line.startsWith(QLatin1String("target=")))
+                tgt = line.mid(7).trimmed();
         }
         if (m_ctlProc != p) { p->deleteLater(); return; }
         m_ctlProc = nullptr;
         if (m_chainOn != on) { m_chainOn = on; emit chainChanged(); }
+        if (m_bypassed != byp) { m_bypassed = byp; emit chainChanged(); }
+        bool devChanged = false;
+        if (!inp.isEmpty() && m_inputRaw != inp) { m_inputRaw = inp; devChanged = true; }
+        if (m_outputRaw != tgt) { m_outputRaw = tgt; devChanged = true; }
+        if (devChanged) emit devicesChanged();
         p->deleteLater();
     });
     p->start(QStringLiteral("hururack-ctl"),
@@ -413,6 +564,25 @@ void RackModel::demoSeed()
     emit slotsChanged();
     m_chainOn = true;
     emit chainChanged();
+    seedDemoDevices();
     m_status = QStringLiteral("demo rack — state file untouched");
     emit statusChanged();
+}
+
+// Placeholder in/out entries for --demo: the pickers are part of the window,
+// so an offscreen render should show them filled without asking the host's
+// PipeWire session for anything.
+void RackModel::seedDemoDevices()
+{
+    m_inputRaws = { QStringLiteral("system"),
+                    QStringLiteral("alsa_input.pci-0000_00_1f.3.analog-stereo"),
+                    QStringLiteral("alsa_output.pci-0000_00_1f.3.analog-stereo.monitor") };
+    m_inputLabels = { QStringLiteral("System audio (rack.sink)"),
+                      QStringLiteral("Built-in Microphone"),
+                      QStringLiteral("Monitor of Built-in Speakers") };
+    m_outputRaws = { QStringLiteral("alsa_output.pci-0000_00_1f.3.analog-stereo") };
+    m_outputLabels = { QStringLiteral("Built-in Speakers") };
+    m_inputRaw = QStringLiteral("system");
+    m_outputRaw = m_outputRaws.value(0);
+    emit devicesChanged();
 }

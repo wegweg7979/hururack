@@ -16,7 +16,13 @@ hururack-ctl available      # stereo LADSPA plugins found on this machine
 hururack-ctl add amp_stereo
 hururack-ctl list
 hururack-ctl on             # writes 90-hururack-sink.conf, restarts PipeWire (~2 s)
-hururack-ctl off            # revert
+hururack-ctl sources        # selectable inputs: mics, sink monitors, ...
+hururack-ctl sinks          # selectable outputs
+hururack-ctl input NAME     # tap that source through the rack (input system = default)
+hururack-ctl output NAME    # play the rack to that sink
+hururack-ctl bypass         # true bypass: straight to hardware, no restart (use = back in)
+hururack-ctl latency 256    # pin the graph quantum live (latency auto releases)
+hururack-ctl off            # revert (removes the config, restarts PipeWire)
 bash bin/check-all        # rack_check + ctl-check + chain-check (make check)
 bash bin/gui-test           # Qt tests + offscreen window render
 ```
@@ -48,12 +54,18 @@ bash bin/gui-test           # Qt tests + offscreen window render
   module, node per slot (`s0`, `s1`, …), `links = [ { output = "s0:Output L"
   input = "s1:Input L" } … ]` between consecutive slots, graph `inputs` from
   slot 0 and `outputs` from the last slot, `node.name = "rack.sink"` capture
-  (Audio/Sink, FL FR, passive), playback to the recorded hardware sink. Control
-  values come from state, falling back to LADSPA default hints (SAMPLE_RATE
-  hints scaled at 48 kHz).
-- **`hururack-ctl`**: `on|off|use|unuse|retarget|reload|status` with the same
+  (Audio/Sink, FL FR, passive), playback to the recorded hardware sink. With
+  a source input selected the capture instead taps that source
+  (`target.object`, node `rack.capture`) and no virtual sink is presented.
+  Both
+  chain ends request `node.latency = "256/48000"` by default (~5.3 ms instead
+  of PipeWire's 1024-frame default quantum; `$HURURACK_LATENCY` frames, `0`
+  disables the request). Control values come from state, falling back to
+  LADSPA default hints (SAMPLE_RATE hints scaled at 48 kHz).
+- **`hururack-ctl`**: `on|off|use|unuse|bypass|latency|retarget|output|input|sources|sinks|reload|status` with the same
   restart recipe as the other chains (reset-failed, 2.1 s cadence floor, verify
   all three systemd units active), plus `init|list|available|add|remove|move|set`.
+  `bypass`/`use`/`unuse` and `latency` never restart PipeWire (see below).
   `on` refuses while an individual sink chain config (`90-hurusat-sink.conf`,
   `90-flexeq-sink.conf`, `90-speechfit-sink.conf`) is present — rack is the one
   sink chain. `HURURACK_CTL_DRYRUN=1` exercises everything without touching the
@@ -63,7 +75,73 @@ bash bin/gui-test           # Qt tests + offscreen window render
   PipeWire when the chain is installed (~2 s silence). Our own plugins keep
   their presets in their own shared mmap files: editing in `hurusat-gui` or
   `flexeq-gui` stays live and click-free, no rack restart. Generic LADSPA
-  controls only take effect on the next reload/restart.
+  controls only take effect on the next reload/restart. Routing (in/out of
+  the rack) and the graph quantum are live — see the next section.
+
+## True bypass and latency
+
+- **True bypass, no restart** (`hururack-ctl bypass`, or the window's
+  `bypass:` button): makes the recorded hardware sink the default sink and
+  moves every playing stream onto it *now*. No samples enter the filter
+  graph — this is not a plugin's Bypass control, which still runs every
+  node. The chain config stays installed but idle (its passive nodes get
+  no input and do no work, unless a generator slot keeps the chain running
+  for its own sound). `hururack-ctl use` (or `unuse` reversed) routes back
+  the same instant way; `off` remains the full uninstall, with its restart.
+  Streams a player pinned to `rack.sink` by name in another tool stay
+  pinned there; the default-sink route and all unpinned streams go direct.
+- **Persistent low latency**: the emitted chain ends request
+  `node.latency = "<frames>/<fs>"` (default `256/48000`, ~5.3 ms versus
+  PipeWire's 1024-frame/21 ms default quantum). The graph runs one quantum
+  per driver, so while the rack is in the path this request pulls the whole
+  graph down to that quantum — check `pw-top`'s QUANT column. Tune with
+  `HURURACK_LATENCY=512 hururack-ctl on` (re-emit) or disable the request
+  with `HURURACK_LATENCY=0`. Smaller is not free: every block must finish
+  its DSP inside one quantum, so heavy chains (oversampling, convolution,
+  many CPU-hungry slots) can xrun at 256 where 512/1024 would be clean.
+- **Live quantum pin** (`hururack-ctl latency 256` / `latency auto`): sets
+  `clock.force-quantum` in PipeWire's settings metadata
+  (`pw-metadata -n settings`), session-wide and immediate, cleared by
+  `latency auto` or a PipeWire restart. Useful to A/B a quantum without
+  re-emitting the chain; it also applies while bypassed.
+
+## Input and output selection
+
+Like huruamp's footer pickers, the rack chooses what goes in and where it
+plays to (`hururack-ctl sources|sinks|input|output`, or the window's
+`in:`/`out:` pickers with a refresh button):
+
+- **Input `system`** (default): the rack is the `rack.sink` virtual sink;
+  whatever is routed there (by default, everything) is the input, and the
+  output is the recorded hardware sink. This is the original mode.
+- **Input `<source>`**: the capture stream taps that Pulse source —
+  `hururack-ctl sources` lists mics/line-ins and every sink's `.monitor`
+  with human descriptions, excluding the rack's own nodes. A mic feeds the
+  rack and the result plays to the output sink (huruamp-style live
+  monitoring through your slots); a sink monitor taps that sink's audio
+  through the rack to the output sink, leaving the system default sink
+  untouched. Route a single app to a null sink and tap its monitor to
+  process just that app. No virtual sink is presented in this mode.
+- **Output `<sink>`** (`hururack-ctl sinks` lists them; `output` with no
+  argument shows the current one): the playback pin recorded in the
+  emitted config. Works in both input modes.
+
+Selections are validated against the live device list, stored in
+`~/.local/state/hururack/input|target`, and take effect by rewriting the
+config and restarting PipeWire (~2 s — the pins live in the daemon config,
+unlike huruamp's client streams). Two things keep that restart from firing
+needlessly: re-selecting the device that is already selected is a no-op
+(`output already X (no restart)`), and while the chain is idle a selection
+is only recorded (`output recorded: X — enable the chain with hururack-ctl
+on`) instead of installing the config and enabling the chain behind your
+back. A name pactl does not list is refused before anything is written or
+restarted. Bypass stays instant in both modes: in
+source mode it mutes the `rack.playback` output (the graph keeps running;
+a monitor tap's direct audio still reaches its own sink). Tapping a sink's
+monitor while hearing that same sink directly doubles the audio, delayed
+by the processed path — choose the output deliberately. Sources are
+treated as stereo (the rack is stereo-only); a mono source is upmixed by
+the stream format negotiation.
 
 ## Window (`hururack-gui`)
 
@@ -81,16 +159,21 @@ hururack-gui --status
   hurusat, flexeq and huruverb edits go live through their shared mmap,
   speechfit-gui writes the slot's controls + reloads the rack), `↑`/`↓` reorder, `remove`; one slider per LADSPA control, with
   log or integer handling from the range hints and text readout.
-- **Footer**: `chain: on/off` button (runs `hururack-ctl on|off` asynchronously,
-  polls `status` every 3 s), `apply (restart)` when a generic control was
-  changed while the chain is live (runs `hururack-ctl reload`), chain state
-  indicator, status line. Structural edits while live (add/remove/move) reload
-  automatically.
+- **Footer**: `in:`/`out:` device pickers (lists from `hururack-ctl
+  sources|sinks`, refresh button; selecting one runs `hururack-ctl
+  input|output <name>`, which restarts the chain), `chain: on/off` button
+  (runs `hururack-ctl on|off` asynchronously,
+  polls `status` every 3 s), a `bypass: on/off` button while the chain is
+  installed (runs `hururack-ctl bypass|use` — instant, no restart; the state
+  indicator then reads "bypassed — direct to hardware"), `apply (restart)`
+  when a generic control was changed while the chain is live (runs
+  `hururack-ctl reload`), chain state indicator, status line. Structural
+  edits while live (add/remove/move) stay behind `apply (restart)`.
 - `--demo` renders 3 slots in memory without touching the state file.
 
 ## Verification (`make check`)
 
-- `tools/rack_check` (45 checks, +5 with the fixture): catalog scans our plugins and system LADSPAs,
+- `tools/rack_check` (64 checks with the fixture): catalog scans our plugins and system LADSPAs,
   sorted, stereo-only, reads hurusat's port names and Bypass default; state
   add/save/reload/move/set round-trip, atomic save, strict load (non-finite
   and duplicate control lines, unreadable file); emitted config has node names `s0/s1`,
@@ -98,13 +181,25 @@ hururack-gui --status
   block, target; one-slot chain has no `links`; empty rack and missing plugin
   fail with named errors. With `$HURURACK_FIXTURE_SO` (built by `make check`
   from `tests/fixture_ladspa.c`): interleaved ports, awkward port names are
-  escaped in the emitted config, unbounded-control ranges synthesized.
+  escaped in the emitted config, unbounded-control ranges synthesized;
+  `node.latency` request (default 256/48000, `$HURURACK_LATENCY` parsing,
+  `0` disables, scales with `$HURURACK_FS`); source-input emission
+  (`target.object`, no virtual sink, `system` = legacy mode, escaping).
 - `bin/ctl-check` (dry run, throwaway HOME): init seeds hurusat+flexeq;
   available includes a system plugin; add off-chain stores state without
-  restart; `on` writes a 3-node linked config with target; set/move/remove
-  rewrite the config and restart only when live; reload/use/unuse/off;
-  refuses while an individual sink chain exists; refuses an empty rack;
-  `--no-restart`; unknown option.
+  restart; `on` writes a 3-node linked config with target and the
+  `node.latency` request; set/move/remove rewrite the config and restart
+  only when live; reload/use/unuse/off; `bypass` and `latency` route/pin
+  without restarting (bad latency values rejected); device selection
+  against a fake `pactl` (`sources`/`sinks` listing with the rack's own
+  nodes excluded, `input` switch emitting a capture target with no virtual
+  sink, source-mode `use`/`bypass` as output mute/unmute, `output`
+  retargeting playback, `input system` restoring sink mode, re-selecting
+  the current input/output not restarting, unlisted names refused, and a
+  selection made while the chain is off only recorded, never installed);
+  porcelain
+  reports `bypassed=` and `input=`; refuses while an individual sink chain
+  exists; refuses an empty rack; `--no-restart`; unknown option.
 - `bin/chain-check`: private PipeWire host (own runtime dir) with the emitted
   5-node chain `hurusat_sat -> flexeq_eq -> speechfit_stereo -> huruverb_reverb -> amp_stereo`:
   every control accepted (incl. speechfit's 19 controls up to port 22
@@ -120,6 +215,10 @@ hururack-gui --status
 
 - Applying edits restarts PipeWire (~2 s): add/remove/reorder and generic
   control changes are batched behind `apply (restart)` in the window.
+  Bypass, re-routing, and the live quantum pin never restart; the graph
+  itself (node list, generic controls) still only changes on restart.
+  In bypass, a generator slot keeps the idle chain processing its own
+  sound (CPU cost only — playback streams are not routed through it).
 - Controls of third-party plugins are stored in `rack.conf` and emitted into
   the config; only plugins with their own shared-mmap bridge (hurusat,
   flexeq, huruverb) are live without restart. speechfit edits rewrite the
@@ -136,8 +235,13 @@ hururack-gui --status
   (`hururack`, `hururack-ctl`, `hururack-gui`, desktop entry, icon) and,
   if wanted, `~/.config/hururack/`, `~/.local/state/hururack/` and
   `~/.config/pipewire/pipewire.conf.d/90-hururack-sink.conf`.
-- Mono-only LADSPA labels are not offered (stereo chain only).
-- Up to 16 slots; latency is the sum of slot latencies. SR-scaled control
+- Mono-only LADSPA labels are not offered (stereo chain only). Source
+  inputs are likewise treated as stereo (mono sources upmix).
+- Changing input/output restarts PipeWire (~2 s): the capture target and
+  playback pin are config-level. The window pickers warn about this in
+  their status line before applying.
+- Up to 16 slots in one graph with one requested quantum; per-slot latency
+  is whatever each plugin reports/processes. SR-scaled control
   defaults/bounds assume the graph rate from `$HURURACK_FS` (default
   48000) — set it to your PipeWire graph rate (e.g. 44100/96000) before
   adding slots with such controls.

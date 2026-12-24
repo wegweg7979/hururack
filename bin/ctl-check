@@ -55,6 +55,7 @@ reject 'restarting PipeWire' "$out" "add without a chain does not restart PipeWi
 out=$("$ctl" on 2>&1) || bad "on failed: $out"
 expect 'reset-failed pipewire.service' "$out" "restart flushes the systemd start-limit counter"
 expect 'node.target  = "dryrun.sink"' "$(cat "$conf")" "config attaches playback to the target sink"
+expect 'node.latency.*256/48000' "$(cat "$conf")" "config requests low node latency (256/48000) by default"
 expect 'label  = hurusat_sat' "$(cat "$conf")" "slot 0 is hurusat_sat"
 expect 'label  = flexeq_eq' "$(cat "$conf")" "slot 1 is flexeq_eq"
 expect 'label  = amp_stereo' "$(cat "$conf")" "slot 2 is amp_stereo"
@@ -90,9 +91,87 @@ out=$("$ctl" use 2>&1) || bad "use failed: $out"
 expect 'dry-run: wpctl set-default' "$out" "use routes the default sink (dry-run)"
 out=$("$ctl" unuse 2>&1) || bad "unuse failed: $out"
 expect 'default sink -> dryrun.sink' "$out" "unuse restores the hardware sink (dry-run)"
+out=$("$ctl" bypass 2>&1) || bad "bypass failed: $out"
+expect 'wpctl set-default dryrun.sink' "$out" "bypass routes the default sink to hardware (dry-run)"
+expect 'bypassed:' "$out" "bypass reports the true-bypass state (dry-run)"
+echo "$out" | grep -q 'restarting PipeWire' && bad "bypass restarted PipeWire" || ok "bypass does not restart PipeWire"
+out=$("$ctl" latency 256 2>&1) || bad "latency failed: $out"
+expect 'clock.force-quantum 256' "$out" "latency pins the graph quantum live (dry-run)"
+echo "$out" | grep -q 'restarting PipeWire' && bad "latency restarted PipeWire" || ok "latency does not restart PipeWire"
+if "$ctl" latency banana >/dev/null 2>&1; then bad "latency banana was accepted"; else ok "latency rejects a non-numeric value"; fi
+
+# --- device selection: fake pactl on PATH for this section only ---
+mkdir -p "$tmp/fakebin"
+cat > "$tmp/fakebin/pactl" <<'PACTLEOF'
+#!/bin/sh
+case "$*" in
+"list sources") printf 'Source #1\n\tState: IDLE\n\tName: alsa_input.pci.hw-mic\n\tDescription: Built-in Microphone\n\nSource #2\n\tState: RUNNING\n\tName: alsa_output.pci.hw-speakers.monitor\n\tDescription: Monitor of Built-in Speakers\n\nSource #3\n\tName: rack.sink.monitor\n\tDescription: hururack\n' ;;
+"list sinks") printf 'Sink #1\n\tState: RUNNING\n\tName: alsa_output.pci.hw-speakers\n\tDescription: Built-in Speakers\n\nSink #2\n\tName: rack.sink\n\tDescription: hururack\n' ;;
+"list short sinks") printf '1\tdryrun.sink\tPipeWire\tfloat32le\n' ;;
+"list short sources") printf '1\talsa_input.pci.hw-mic\tPipeWire\n' ;;
+*) : ;;
+esac
+PACTLEOF
+chmod +x "$tmp/fakebin/pactl"
+old_path=$PATH
+export PATH="$tmp/fakebin:$PATH"
+out=$("$ctl" sources 2>&1) || bad "sources failed: $out"
+expect 'alsa_input.pci.hw-mic' "$out" "sources lists the microphone source"
+expect 'Built-in Microphone' "$out" "sources shows human descriptions"
+echo "$out" | grep -q 'rack.sink.monitor' && bad "sources includes the rack's own monitor" || ok "sources excludes the rack's own nodes"
+out=$("$ctl" sinks 2>&1) || bad "sinks failed: $out"
+expect 'alsa_output.pci.hw-speakers' "$out" "sinks lists the hardware sink"
+echo "$out" | grep -q 'rack.sink' && bad "sinks includes rack.sink itself" || ok "sinks excludes rack.sink"
+out=$("$ctl" input alsa_input.pci.hw-mic 2>&1) || bad "input switch failed: $out"
+expect 'target.object.*alsa_input.pci.hw-mic' "$(cat "$conf")" "input switch emits a capture target for the source"
+echo "$(cat "$conf")" | grep -q 'Audio/Sink' && bad "source mode still presents a virtual sink" || ok "source mode has no virtual sink"
+expect 'restarting PipeWire' "$out" "input switch restarts to apply (dry-run)"
+out=$("$ctl" use 2>&1) || bad "use in source mode failed: $out"
+expect 'set-mute -n rack.playback 0' "$out" "use in source mode unmutes the rack output (dry-run)"
+out=$("$ctl" bypass 2>&1) || bad "bypass in source mode failed: $out"
+expect 'set-mute -n rack.playback 1' "$out" "bypass in source mode mutes the rack output (dry-run)"
+echo "$out" | grep -q 'restarting PipeWire' && bad "source-mode bypass restarted PipeWire" || ok "source-mode bypass does not restart PipeWire"
+out=$("$ctl" output alsa_output.pci.hw-speakers 2>&1) || bad "output switch failed: $out"
+expect 'node.target  = "alsa_output.pci.hw-speakers"' "$(cat "$conf")" "output switch retargets playback in the emitted config"
+out=$("$ctl" input system 2>&1) || bad "input system failed: $out"
+expect 'name.*=.*"rack.sink"' "$(cat "$conf")" "input system restores the virtual sink mode"
+
+# Re-selecting what is already selected is a no-op, not a 2 s PipeWire restart.
+out=$("$ctl" input system 2>&1) || bad "repeat input selection failed: $out"
+expect 'no restart' "$out" "re-selecting the current input reports a no-op"
+reject 'restarting PipeWire' "$out" "re-selecting the current input does not restart PipeWire"
+out=$("$ctl" output alsa_output.pci.hw-speakers 2>&1) || bad "repeat output selection failed: $out"
+expect 'no restart' "$out" "re-selecting the current output reports a no-op"
+reject 'restarting PipeWire' "$out" "re-selecting the current output does not restart PipeWire"
+
+# A name that is not in the live device list is refused (dry-run validates too:
+# the listing is read-only).
+if "$ctl" input alsa_input.nope >/dev/null 2>&1; then
+    bad "input accepted a source that pactl does not list"
+else
+    ok "input refuses a source that pactl does not list"
+fi
+if "$ctl" output alsa_output.nope >/dev/null 2>&1; then
+    bad "output accepted a sink that pactl does not list"
+else
+    ok "output refuses a sink that pactl does not list"
+fi
 out=$("$ctl" off 2>&1) || bad "off failed: $out"
 [ -f "$conf" ] && bad "off left the config behind"
 [ -f "$conf" ] || ok "off removes the config"
+
+# Device selection with the chain off records the choice and installs nothing:
+# writing the config here used to enable the chain (and restart PipeWire ~2 s)
+# behind the caller's back, which the window's pickers would have triggered
+# while the chain was idle.
+out=$("$ctl" output alsa_output.pci.hw-speakers 2>&1) || bad "output while off failed: $out"
+expect 'output recorded' "$out" "output while the chain is off is recorded, not applied"
+[ -f "$conf" ] && bad "output while the chain was off installed the chain" || ok "output while the chain is off does not install the chain"
+reject 'restarting PipeWire' "$out" "output while the chain is off does not restart PipeWire"
+out=$("$ctl" input system 2>&1) || bad "input while off failed: $out"
+expect 'input recorded' "$out" "input while the chain is off is recorded, not applied"
+[ -f "$conf" ] && bad "input while the chain was off installed the chain" || ok "input while the chain is off does not install the chain"
+export PATH="$old_path"
 
 # --- other individual chains block 'on' ---
 mkdir -p "$(dirname "$conf")"
@@ -184,6 +263,8 @@ expect 'hururack-ctl on' "$out" "--help prints usage and exits 0"
 # --- status --porcelain is the GUI's contract ---
 out=$("$ctl" status --porcelain 2>&1) || bad "status --porcelain failed: $out"
 expect 'chain_on=0' "$out" "porcelain reports chain_on=0 after off"
+expect 'bypassed=' "$out" "porcelain reports bypassed="
+expect 'input=' "$out" "porcelain reports input="
 expect 'conf=' "$out" "porcelain reports conf="
 
 # --- status reports state ---
