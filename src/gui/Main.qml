@@ -196,7 +196,7 @@ ApplicationWindow {
                         Layout.fillWidth: true
                     }
                     Rectangle {
-                        visible: slotCard.slotData.editor !== ""
+                        objectName: "edit_" + slotCard.slotIndex
                         width: 66; height: 24; radius: 3
                         color: theme.lighterBackground
                         border.color: theme.muted

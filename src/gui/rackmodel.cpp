@@ -20,6 +20,9 @@ QString editorForLabel(const char *label)
     if (!strcmp(label, "speechfit_stereo")) return QStringLiteral("speechfit-gui");
     if (!strcmp(label, "huruverb_reverb")) return QStringLiteral("huruverb-gui");
     if (!strcmp(label, "hurukey_synth")) return QStringLiteral("hurukey-gui");
+    if (!strcmp(label, "huruexciter_ax")) return QStringLiteral("huruexciter-gui");
+    if (!strcmp(label, "hurumeter_meter")) return QStringLiteral("hurumeter-gui");
+    if (!strcmp(label, "hurusampler")) return QStringLiteral("hurusampler-gui");
     return {};
 }
 }  // namespace

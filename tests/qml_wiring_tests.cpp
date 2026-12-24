@@ -93,6 +93,11 @@ void QmlWiringTests::rackControlsPresent()
     rack.refreshDevices();  // demo mode: re-seeds the lists, emits devicesChanged
     QCOMPARE(inPicker->property("currentIndex").toInt(), rack.inputIndex());
     QVERIFY2(findByName(root, QStringLiteral("remove_1")), "remove button for slot 1 not found");
+    // Every slot has an edit button, including generic LADSPA plugins with
+    // no dedicated window (amp_stereo in slot 2).
+    for (int i = 0; i < rack.slotCount(); ++i)
+        QVERIFY2(findByName(root, QStringLiteral("edit_%1").arg(i)),
+                 qPrintable(QStringLiteral("edit button for slot %1 not found").arg(i)));
 }
 
 void QmlWiringTests::removeButtonDropsSlot()

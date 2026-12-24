@@ -177,10 +177,11 @@ hururack-gui --status
 ```
 
 - **Add bar**: scanned stereo LADSPA catalog (ComboBox) + `add`.
-- **Slot cards**: `#n`, label, plugin name; `edit` (starts hurusat-gui /
-  flexeq-gui / speechfit-gui / huruverb-gui when that plugin is in the rack;
-  hurusat, flexeq and huruverb edits go live through their shared mmap,
-  speechfit-gui writes the slot's controls + reloads the rack), `↑`/`↓` reorder, `remove`; one slider per LADSPA control, with
+- **Slot cards**: `#n`, label, plugin name; `edit` on every slot (starts
+  hurusat-gui / flexeq-gui / speechfit-gui / huruverb-gui / hurukey-gui /
+  huruexciter-gui / hurumeter-gui / hurusampler-gui when that plugin is in the
+  rack, or reports that a generic LADSPA has no dedicated window), `↑`/`↓`
+  reorder, `remove`; one slider per LADSPA control, with
   log or integer handling from the range hints and text readout.
 - **Footer**: `in:`/`out:` device pickers (lists from `hururack-ctl
   sources|sinks`, refresh button; selecting one runs `hururack-ctl

@@ -17,6 +17,7 @@ private slots:
     void cleanup();
 
     void catalogAndAdd();
+    void editorsCoverOwnPlugins();
     void editMoveRemove();
     void demoDoesNotWriteState();
     void chainToggleDryRun();
@@ -69,6 +70,29 @@ void GuiTests::catalogAndAdd()
     rack.addPlugin(eq.value("label").toString(), eq.value("plugin").toString());
     QCOMPARE(rack.slotCount(), 2);
     QCOMPARE(rack.slotList()[1].toMap().value("editor").toString(), QStringLiteral("flexeq-gui"));
+}
+
+void GuiTests::editorsCoverOwnPlugins()
+{
+    RackModel rack;
+    const QList<QPair<QString, QString>> expected = {
+        {QStringLiteral("huruexciter_ax"), QStringLiteral("huruexciter-gui")},
+        {QStringLiteral("hurumeter_meter"), QStringLiteral("hurumeter-gui")},
+        {QStringLiteral("hurusampler"), QStringLiteral("hurusampler-gui")},
+        {QStringLiteral("hurukey_synth"), QStringLiteral("hurukey-gui")},
+        {QStringLiteral("huruverb_reverb"), QStringLiteral("huruverb-gui")},
+    };
+    int checked = 0;
+    for (const auto &pair : expected) {
+        const QVariantMap avail = findAvail(rack.available(), pair.first);
+        if (avail.isEmpty()) continue;
+        rack.addPlugin(avail.value("label").toString(), avail.value("plugin").toString());
+        const QVariantMap slot = rack.slotList().last().toMap();
+        QCOMPARE(slot.value("label").toString(), pair.first);
+        QCOMPARE(slot.value("editor").toString(), pair.second);
+        ++checked;
+    }
+    QVERIFY2(checked > 0, "none of the own plugins with editors were found");
 }
 
 void GuiTests::editMoveRemove()
