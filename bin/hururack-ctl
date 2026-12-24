@@ -290,15 +290,39 @@ write_conf() {
     echo "wrote $CONF"
 }
 
-# Move every playing stream to sink id $1. This is what makes routing
-# changes (use/unuse/bypass) take effect on already-playing audio, not just
-# on streams started afterwards.
+# PulseAudio sink index for pactl move-sink-input.
+pulse_sink_index() {
+    pactl list short sinks 2>/dev/null | awk -v n="$1" '$2 == n {print $1; exit}'
+}
+
+# Move every playing stream to sink name $1 (routing changes take effect on
+# already-playing audio, not just new streams). pactl wants its own Pulse
+# index, not the PipeWire global id.
 move_inputs_to() {
-    local id="$1"
+    local name="$1" id
+    [ -n "$name" ] || return 0
+    id=$(pulse_sink_index "$name")
     [ -n "$id" ] || return 0
     pactl list short sink-inputs 2>/dev/null | awk '{print $1}' | while read -r i; do
         session_cmd pactl move-sink-input "$i" "$id" >/dev/null 2>&1 || true
     done
+}
+
+default_sink_name() {
+    wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null \
+        | sed -n 's/.*node\.name = "\(.*\)"/\1/p'
+}
+
+# PipeWire global object id for wpctl (NOT the pactl list index: they are
+# different numbering spaces and wpctl rejects a stale Pulse index with
+# "Node 'N' not found"). Prefer `wpctl status -n`, fall back to pw-dump.
+sink_id_of() {
+    local id
+    id=$(status_node_id "$1")
+    [ -n "$id" ] || id=$(pw-dump 2>/dev/null | awk -v n="$1" '
+        /"id":/ { v = $0; gsub(/[^0-9]/, "", v); id = v }
+        index($0, "\"node.name\": \"" n "\"") { print id; exit }')
+    printf '%s' "$id"
 }
 
 set_default_sink() {
@@ -306,26 +330,19 @@ set_default_sink() {
         session_cmd wpctl set-default rack.sink
         return 0
     fi
-    local id tries=0
+    local name="rack.sink" id tries=0
     # After a restart the sink node can take a moment to appear; wait up to ~3 s
     # instead of giving up on the first look and leaving audio unrouted.
-    id=$(pactl list short sinks 2>/dev/null | awk '$2 ~ /^rack/ {print $1; exit}')
+    id=$(sink_id_of "$name")
     while [ -z "$id" ] && [ "$tries" -lt 15 ]; do
         sleep 0.2
         tries=$((tries + 1))
-        id=$(pactl list short sinks 2>/dev/null | awk '$2 ~ /^rack/ {print $1; exit}')
+        id=$(sink_id_of "$name")
     done
-    if [ -n "$id" ]; then
-        session_cmd wpctl set-default "$id" && echo "default sink -> rack (id $id)"
-    else
-        echo "warning: rack sink not found; audio not routed through it" >&2
-    fi
-    move_inputs_to "$id"
-}
-
-# wpctl set-default wants the numeric sink ID, not a node name; resolve it.
-sink_id_of() {
-    pactl list short sinks 2>/dev/null | awk -v n="$1" '$2 == n {print $1; exit}'
+    [ -n "$id" ] || die "$name not found in the graph; audio was not routed through it"
+    wpctl set-default "$id" >/dev/null || die "could not make $name the default sink (wpctl set-default $id failed)"
+    echo "default sink -> rack (id $id)"
+    move_inputs_to "$name"
 }
 
 restore_default() {
@@ -338,12 +355,10 @@ restore_default() {
     n=$(hw_sink_name)
     [ -n "$n" ] || return 0
     id=$(sink_id_of "$n")
-    if [ -n "$id" ]; then
-        wpctl set-default "$id" >/dev/null && echo "default sink -> $n (id $id)"
-        move_inputs_to "$id"
-    else
-        echo "warning: could not restore the default sink: '$n' is not in the graph" >&2
-    fi
+    [ -n "$id" ] || die "could not restore the default sink: '$n' is not in the graph"
+    wpctl set-default "$id" >/dev/null || die "could not make '$n' the default sink (wpctl set-default $id failed)"
+    echo "default sink -> $n (id $id)"
+    move_inputs_to "$n"
     if [ "$(cur_input)" != system ]; then
         # A stale source-mode mute must not survive a restart/reinstall
         # (best effort: after 'off' the playback node legitimately is gone).
@@ -379,8 +394,11 @@ bypass_cmd() {
     fi
     id=$(sink_id_of "$target")
     [ -n "$id" ] || die "hardware sink '$target' is not in the graph; not bypassing (streams would have nowhere to go)"
-    wpctl set-default "$id" >/dev/null && echo "default sink -> $target (id $id)"
-    move_inputs_to "$id"
+    wpctl set-default "$id" >/dev/null || die "could not move the default sink to '$target' (wpctl set-default $id failed); not bypassing"
+    def=$(default_sink_name)
+    [ "$def" = "$target" ] || die "default sink is '${def:-unknown}' after wpctl set-default $id; not bypassing"
+    echo "default sink -> $target (id $id)"
+    move_inputs_to "$target"
     echo "bypassed: all streams go straight to $target (no PipeWire restart)"
 }
 
@@ -505,7 +523,13 @@ on)
     need "$BIN"
     others=$(other_chains)
     if [ -n "$others" ]; then
-        die "individual sink chain config(s) present:$others — disable them first (e.g. hurusat-ctl off / flexeq-ctl off); the rack is the one sink chain"
+        cmds=""
+        for base in $others; do
+            name=${base#90-}
+            name=${name%-sink.conf}
+            cmds="$cmds ${name}-ctl off"
+        done
+        die "individual sink chain config(s) present:$others — disable them first:$cmds (the rack is the one sink chain)"
     fi
     target="$target_opt"
     if [ -z "$target" ]; then
