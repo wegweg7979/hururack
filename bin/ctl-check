@@ -162,6 +162,12 @@ expect 'set-mute -n rack.playback 0' "$out" "use in source mode unmutes the rack
 out=$("$ctl" bypass 2>&1) || bad "bypass in source mode failed: $out"
 expect 'set-mute -n rack.playback 1' "$out" "bypass in source mode mutes the rack output (dry-run)"
 echo "$out" | grep -q 'restarting PipeWire' && bad "source-mode bypass restarted PipeWire" || ok "source-mode bypass does not restart PipeWire"
+# A sink monitor is picked by its Pulse name but emitted as the native tap.
+out=$("$ctl" input alsa_output.pci.hw-speakers.monitor 2>&1) || bad "monitor input switch failed: $out"
+expect 'stream.capture.sink = true' "$(cat "$conf")" "a sink-monitor input emits the native sink tap"
+expect 'target.object.*alsa_output.pci.hw-speakers"' "$(cat "$conf")" "the tap targets the sink itself"
+echo "$(cat "$conf")" | grep -q 'target.object.*\.monitor' && bad "the emitted tap still targets the Pulse monitor name" || ok "the tap drops the .monitor suffix"
+out=$("$ctl" input alsa_input.pci.hw-mic 2>&1) || bad "input back to the mic failed: $out"
 out=$("$ctl" output alsa_output.pci.hw-speakers 2>&1) || bad "output switch failed: $out"
 expect 'node.target  = "alsa_output.pci.hw-speakers"' "$(cat "$conf")" "output switch retargets playback in the emitted config"
 out=$("$ctl" input system 2>&1) || bad "input system failed: $out"

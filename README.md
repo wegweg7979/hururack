@@ -131,8 +131,15 @@ plays to (`hururack-ctl sources|sinks|input|output`, or the window's
   rack and the result plays to the output sink (huruamp-style live
   monitoring through your slots); a sink monitor taps that sink's audio
   through the rack to the output sink, leaving the system default sink
-  untouched. Route a single app to a null sink and tap its monitor to
-  process just that app. No virtual sink is presented in this mode.
+  untouched. The two are emitted differently, because a `.monitor` name
+  exists only inside pipewire-pulse: a mic is a plain `target.object`,
+  while a monitor is emitted as the native sink tap WirePlumber links
+  without the Pulse layer — `stream.capture.sink = true` with the sink
+  itself as `target.object` (the suffix is stripped). Verified against a
+  private WirePlumber host: the chain links capture -> sink monitor and
+  playback -> the output sink. Route a single app to a null sink and tap
+  its monitor to process just that app. No virtual sink is presented in
+  this mode.
 - **Output `<sink>`** (`hururack-ctl sinks` lists them; `output` with no
   argument shows the current one): the playback pin recorded in the
   emitted config. Works in both input modes.
@@ -184,7 +191,7 @@ hururack-gui --status
 
 ## Verification (`make check`)
 
-- `tools/rack_check` (64 checks with the fixture): catalog scans our plugins and system LADSPAs,
+- `tools/rack_check` (66 checks with the fixture): catalog scans our plugins and system LADSPAs,
   sorted, stereo-only, reads hurusat's port names and Bypass default; state
   add/save/reload/move/set round-trip, atomic save, strict load (non-finite
   and duplicate control lines, unreadable file); emitted config has node names `s0/s1`,
@@ -195,7 +202,9 @@ hururack-gui --status
   escaped in the emitted config, unbounded-control ranges synthesized;
   `node.latency` request (default 256/48000, `$HURURACK_LATENCY` parsing,
   `0` disables, scales with `$HURURACK_FS`); source-input emission
-  (`target.object`, no virtual sink, `system` = legacy mode, escaping).
+  (`target.object`, no virtual sink, `system` = legacy mode, escaping);
+  a `.monitor` input becoming the native sink tap (`stream.capture.sink`,
+  suffix stripped) while a mic stays a plain capture target.
 - `bin/ctl-check` (dry run, throwaway HOME): init seeds hurusat+flexeq;
   available includes a system plugin; add off-chain stores state without
   restart; `on` writes a 3-node linked config with target and the
@@ -210,11 +219,14 @@ hururack-gui --status
   selection made while the chain is off only recorded, never installed;
   source-mode mute resolving `rack.playback` through `wpctl status -n`
   with a stub wpctl that rejects `inspect -n`, so the id resolution works
-  on an image with no pw-dump); porcelain
+  on an image with no pw-dump; a sink-monitor input emitted as the native
+  sink tap); porcelain
   reports `bypassed=` and `input=`; refuses while an individual sink chain
   exists; refuses an empty rack; `--no-restart`; unknown option.
 - `bin/chain-check`: private PipeWire host (own runtime dir) with the emitted
-  5-node chain `hurusat_sat -> flexeq_eq -> speechfit_stereo -> huruverb_reverb -> amp_stereo`:
+  5-node chain `hurusat_sat -> flexeq_eq -> speechfit_stereo -> huruverb_reverb -> amp_stereo`
+  (plus the source-input and monitor-tap emission shapes, and the
+  `node.latency` request):
   every control accepted (incl. speechfit's 19 controls up to port 22
   "Sample Rate"), descriptors and port names mapped (including amp_stereo's
   interleaved "Input (Left)/(Right)" and Gain control), graph logs all six

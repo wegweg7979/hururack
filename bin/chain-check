@@ -110,6 +110,17 @@ else
     bad "source-input emission is wrong (target.object / rack.sink)"
 fi
 
+# A monitor tap must be emitted in the native shape (WP links a sink's
+# monitor ports only with stream.capture.sink on the sink itself).
+"$root/hururack" --emit-conf --input alsa_output.test-speakers.monitor > "$run/rack-monitor.conf"
+if grep -q 'stream.capture.sink = true' "$run/rack-monitor.conf" \
+   && grep -q 'target.object    = "alsa_output.test-speakers"' "$run/rack-monitor.conf" \
+   && ! grep -q 'target.object.*\.monitor' "$run/rack-monitor.conf"; then
+    ok "monitor-tap emission is the native sink tap (stream.capture.sink, no suffix)"
+else
+    bad "monitor-tap emission is not the native shape"
+fi
+
 # Only the bare-daemon 'Host is down' error is tolerated.
 errs=$(grep -E '^\[E\]' "$run/pw.log" | grep -v "can't connect: Host is down" || true)
 if [ -n "$errs" ]; then

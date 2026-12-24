@@ -11,9 +11,9 @@
 /* Plugin paths, labels and port names come from state and from arbitrary
  * .so descriptors; none of them may break out of the SPA string they are
  * interpolated into. Writes s with JSON-style escapes (no surrounding quotes). */
-static void fprint_escaped(FILE *out, const char *s)
+static void fprint_escaped_n(FILE *out, const char *s, size_t n)
 {
-    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+    for (const unsigned char *p = (const unsigned char *)s; n-- > 0 && *p; ++p) {
         switch (*p) {
         case '"':  fputs("\\\"", out); break;
         case '\\': fputs("\\\\", out); break;
@@ -25,6 +25,18 @@ static void fprint_escaped(FILE *out, const char *s)
             else fputc(*p, out);
         }
     }
+}
+
+static void fprint_escaped(FILE *out, const char *s)
+{
+    fprint_escaped_n(out, s, strlen(s));
+}
+
+/* A Pulse sink-monitor source name ("<sink>.monitor"). */
+static int ends_with_monitor(const char *s)
+{
+    size_t n = s ? strlen(s) : 0;
+    return n > 8 && strcmp(s + n - 8, ".monitor") == 0;
 }
 
 static int label_is_simple(const char *s)
@@ -71,6 +83,13 @@ int hr_emit_conf_ex(FILE *out, const HrRack *r, const char *target,
     /* Source-input mode: capture taps a named source instead of presenting
      * the rack.sink virtual sink. "system" is the historical default. */
     const int source_mode = input && *input && strcmp(input, "system") != 0;
+    /* A sink monitor is a Pulse-layer name: the native graph has no
+     * "<sink>.monitor" node to point at (pipewire-pulse synthesizes the
+     * source). WirePlumber links a capture node to a sink's monitor ports
+     * only when the stream asks for the sink (stream.capture.sink) and the
+     * target is the sink itself, so the suffix comes off and the flag goes
+     * on — the same config then works with or without the Pulse layer. */
+    const int monitor_tap = source_mode && ends_with_monitor(input);
     if (!r || r->count <= 0) {
         if (err) snprintf(err, errn, "the rack is empty: add a plugin first");
         return -1;
@@ -203,8 +222,12 @@ int hr_emit_conf_ex(FILE *out, const HrRack *r, const char *target,
         fprintf(out, "                audio.position   = [ FL FR ]\n");
         if (lat > 0) fprintf(out, "                node.latency     = \"%d/%d\"\n", lat, fs);
         if (!has_generator) fprintf(out, "                node.passive     = true\n");
+        if (monitor_tap) fprintf(out, "                stream.capture.sink = true\n");
         fputs("                target.object    = \"", out);
-        fprint_escaped(out, input);
+        /* A monitor tap targets the sink itself: its monitor ports are what
+         * WirePlumber connects when stream.capture.sink is set. */
+        if (monitor_tap) fprint_escaped_n(out, input, strlen(input) - 8);
+        else fprint_escaped(out, input);
         fputs("\"\n", out);
     } else {
         fprintf(out, "                node.name        = \"rack.sink\"\n");

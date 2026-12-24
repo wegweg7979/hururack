@@ -265,6 +265,23 @@ int main(void)
           (slurp(f, out, 65536), strstr(out, "target.object    = \"we\\\"ird\"") != NULL),
           "source names are escaped in the capture target");
 
+    /* A Pulse sink monitor ("<sink>.monitor") is not a native node: the
+     * capture must ask for the sink's monitor ports instead (WP links that
+     * only with stream.capture.sink), so the suffix is stripped. */
+    reset_file(f);
+    check(hr_emit_conf_ex(f, &r3, "hw.sink", "alsa_output.test-speakers.monitor", err, sizeof(err)) == 0 &&
+          (slurp(f, out, 65536),
+           strstr(out, "stream.capture.sink = true") != NULL &&
+           strstr(out, "target.object    = \"alsa_output.test-speakers\"") != NULL &&
+           strstr(out, "target.object    = \"alsa_output.test-speakers.monitor\"") == NULL),
+          "a .monitor input becomes a native sink tap (stream.capture.sink, no suffix)");
+    reset_file(f);
+    check(hr_emit_conf_ex(f, &r3, "hw.sink", "alsa_input.testmic", err, sizeof(err)) == 0 &&
+          (slurp(f, out, 65536),
+           strstr(out, "stream.capture.sink") == NULL &&
+           strstr(out, "target.object    = \"alsa_input.testmic\"") != NULL),
+          "a microphone input stays a plain capture target");
+
     /* ---- hermetic fixture plugin ($HURURACK_FIXTURE_SO, tests/) ---- */
     const char *fix = getenv("HURURACK_FIXTURE_SO");
     if (fix && *fix) {

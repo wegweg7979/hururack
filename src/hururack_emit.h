@@ -21,7 +21,11 @@ int hr_emit_conf(FILE *out, const HrRack *r, const char *target,
  *     (Audio/Sink capture), the chain presents rack.sink as the rack input.
  *   anything else — a PipeWire source node.name (mic, sink monitor, ...):
  *     the capture stream taps that source (target.object) and no virtual
- *     sink is presented; playback still goes to `target`. */
+ *     sink is presented; playback still goes to `target`. A name ending in
+ *     ".monitor" is a Pulse sink monitor: it is emitted as the native shape
+ *     WirePlumber links without the Pulse layer — stream.capture.sink = true
+ *     with the sink itself as target.object (the ".monitor" node name only
+ *     exists inside pipewire-pulse). */
 int hr_emit_conf_ex(FILE *out, const HrRack *r, const char *target,
                     const char *input, char *err, size_t errn);
 
