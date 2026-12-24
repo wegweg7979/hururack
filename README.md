@@ -90,11 +90,13 @@ bash bin/gui-test           # Qt tests + offscreen window render
   the same instant way; `off` remains the full uninstall, with its restart.
   Streams a player pinned to `rack.sink` by name in another tool stay
   pinned there; the default-sink route and all unpinned streams go direct.
-- **Persistent low latency**: the emitted chain ends request
+- **Persistent low latency (requested)**: the emitted chain ends ask for
   `node.latency = "<frames>/<fs>"` (default `256/48000`, ~5.3 ms versus
-  PipeWire's 1024-frame/21 ms default quantum). The graph runs one quantum
-  per driver, so while the rack is in the path this request pulls the whole
-  graph down to that quantum — check `pw-top`'s QUANT column. Tune with
+  PipeWire's 1024-frame/21 ms default). It is a request, not a guarantee:
+  the *driver* owns the quantum, and a private-host probe with a null-sink
+  driver kept 1024 with the request present, so confirm what actually
+  happened — `pw-top`'s QUANT column, or `keep quantum:<n>` in the daemon's
+  own debug log (`PIPEWIRE_DEBUG=4`), read while audio is flowing. Tune with
   `HURURACK_LATENCY=512 hururack-ctl on` (re-emit) or disable the request
   with `HURURACK_LATENCY=0`. Smaller is not free: every block must finish
   its DSP inside one quantum, so heavy chains (oversampling, convolution,
