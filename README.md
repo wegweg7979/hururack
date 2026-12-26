@@ -1,5 +1,7 @@
 # hururack — a PipeWire audio plugin rack
 
+![hururack window](docs/screenshot.png)
+
 One virtual sink whose PipeWire `filter-chain` graph is an ordered chain of
 LADSPA plugins, so all system audio can run through our own plugins (hurusat,
 flexeq, speechfit) and anyone else's LADSPA plugins:
