@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QElapsedTimer>
+#include <QFileSystemWatcher>
 #include <QHash>
 #include <QObject>
 #include <QProcess>
@@ -95,6 +96,18 @@ public:
     // tests / CLI helpers
     void demoSeed();
     void refreshChain();
+    // Live-read a slot plugin's published bypass flag from its shared file
+    // (the seven plugins with a shared `bypassed` int; speechfit publishes
+    // through its meter file instead). Returns -1 when no live value is
+    // available, so the caller falls back to the rack.conf value.
+    int liveBypassed(const QString &label) const;
+    // True when the slot's dedicated editor binary is actually installed.
+    bool editorInstalled(const QString &editor) const;
+    // (Re-)arm the rack.conf watcher after (re)loading state.
+    void armStateWatch();
+    // Re-read rack.conf into m_rack (no map rebuild) so a mutator edits the
+    // freshest on-disk state; no-op in demo mode or while a save is pending.
+    void refreshState();
 
 signals:
     void slotsChanged();
@@ -160,4 +173,11 @@ private:
     QElapsedTimer m_saveClock;
     qint64 m_lastSaveMs = -1;
     bool m_savePending = false;
+
+    // rack.conf is also written by `hururack set` (speechfit-gui's preset
+    // path) and by hand. Watch it so a recompiled slot list never writes a
+    // stale in-memory copy over those edits; we write it ourselves too, so
+    // the watcher is re-armed only after our own save lands.
+    QFileSystemWatcher m_stateWatcher;
+    QTimer m_livePoll; // live bypass flags from the plugins' shared files
 };

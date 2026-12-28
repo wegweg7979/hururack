@@ -144,7 +144,7 @@ ApplicationWindow {
                     }
                 }
                 Text {
-                    text: "↑ ↓ reorder · generic controls work on any LADSPA slot"
+                    text: "↑ ↓ reorder · sliders on generic LADSPA slots"
                     font.family: theme.fontFamily
                     font.pixelSize: 11
                     color: theme.muted

@@ -5,6 +5,7 @@
 #include <QDir>
 #include <QFile>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QTemporaryDir>
 
 #include "rackmodel.h"
@@ -19,6 +20,8 @@ private slots:
     void catalogAndAdd();
     void editorsCoverOwnPlugins();
     void slotBypassIsAButtonNotASlider();
+    void externalStateEditSurvivesSave();
+    void liveBypassFlagWins();
     void editMoveRemove();
     void demoDoesNotWriteState();
     void chainToggleDryRun();
@@ -133,6 +136,82 @@ void GuiTests::slotBypassIsAButtonNotASlider()
              qPrintable(QStringLiteral("bypass toggle not stored (got: %1)").arg(QString::fromLocal8Bit(text))));
     rack.setControl(0, 18, 0.0);
     QCOMPARE(rack.slotList()[0].toMap().value("bypassed").toBool(), false);
+}
+
+void GuiTests::externalStateEditSurvivesSave()
+{
+    // rack.conf is also written by `hururack set` (speechfit-gui's preset
+    // path). The GUI holds an in-memory copy and rewrites the whole file on
+    // every save, so an external edit made behind its back must survive the
+    // next save — the watcher reloads on the external write, and each
+    // mutator re-reads before editing (refreshState).
+    RackModel rack;
+    const QVariantMap sf = findAvail(rack.available(), QStringLiteral("speechfit_stereo"));
+    if (sf.isEmpty()) QSKIP("speechfit_stereo not in the scanned catalog");
+    rack.addPlugin(sf.value("label").toString(), sf.value("plugin").toString());
+    const QString statePath = QString::fromLocal8Bit(qgetenv("HURURACK_RACK"));
+
+    // External edit: change control 0 (speechfit's Highpass) behind the
+    // window's back, as `hururack set 0 0 200` would.
+    {
+        QFile f(statePath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QString text = QString::fromLocal8Bit(f.readAll());
+        f.close();
+        QVERIFY2(text.contains(QStringLiteral("control = 0 ")),
+                 qPrintable(QStringLiteral("no control 0 line to edit (got: %1)").arg(text)));
+        text.replace(QRegularExpression(QStringLiteral("control = 0 [^\\n]*")),
+                       QStringLiteral("control = 0 200"));
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(text.toUtf8());
+        f.close();
+    }
+    QTest::qWait(300); // let the watcher deliver fileChanged
+
+    // The bypass-button write must land on the fresh state, not restore
+    // the stale preset: control 0 stays 200, bypass becomes 1.
+    rack.setControl(0, 18, 1.0);
+    QFile f(statePath);
+    QVERIFY(f.open(QIODevice::ReadOnly));
+    const QByteArray text = f.readAll();
+    f.close();
+    QVERIFY2(text.contains("control = 0 200"),
+             qPrintable(QStringLiteral("external edit lost (got: %1)").arg(QString::fromLocal8Bit(text))));
+    QVERIFY2(text.contains("control = 18 1"),
+             qPrintable(QStringLiteral("bypass toggle not stored (got: %1)").arg(QString::fromLocal8Bit(text))));
+}
+
+void GuiTests::liveBypassFlagWins()
+{
+    // A running own-plugin publishes its bypass flag in its shared file;
+    // the header button must show that live value, not the stored one.
+    // flexeq's FeqShared publishes pseq/running/bypassed at 732/736/740.
+    const QString shared = m_tmp->path() + "/flexeq-test.shared";
+    qputenv("FLEXEQ_SHARED", shared.toUtf8());
+    {
+        QFile f(shared);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        QByteArray blob(1024, '\0');
+        const uint32_t magic = 0x46455132u;
+        memcpy(blob.data(), &magic, 4);
+        auto *ints = reinterpret_cast<int *>(blob.data());
+        ints[732 / 4] = 2;   // pseq (even, stable)
+        ints[736 / 4] = 1;   // running
+        ints[740 / 4] = 1;   // bypassed
+        f.write(blob);
+        f.close();
+    }
+
+    RackModel rack;
+    const QVariantMap eq = findAvail(rack.available(), QStringLiteral("flexeq_eq"));
+    if (eq.isEmpty()) QSKIP("flexeq_eq not in the scanned catalog");
+    rack.addPlugin(eq.value("label").toString(), eq.value("plugin").toString());
+    // Stored value is 0 (fresh slot), shared file says bypassed=1.
+    QCOMPARE(rack.slotList()[0].toMap().value("bypassed").toBool(), true);
+    QCOMPARE(rack.liveBypassed(QStringLiteral("flexeq_eq")), 1);
+    QCOMPARE(rack.liveBypassed(QStringLiteral("amp_stereo")), -1); // no reader
+
+    qunsetenv("FLEXEQ_SHARED");
 }
 
 void GuiTests::editMoveRemove()

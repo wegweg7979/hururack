@@ -1,9 +1,14 @@
 #include "rackmodel.h"
 
 #include <QFileInfo>
+#include <QStandardPaths>
 
 #include <cmath>
 #include <cstring>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "hururack_scan.h"
 #include "ladspa_min.h"
@@ -25,6 +30,123 @@ QString editorForLabel(const char *label)
     if (!strcmp(label, "hurusampler")) return QStringLiteral("hurusampler-gui");
     return {};
 }
+
+// A hint-bounded 0..1 control named "Bypass" is a switch the header renders
+// as a button, never a slider. The bounds must be the descriptor's own
+// (BOUNDED_BELOW/ABOVE with lo==0, hi==1): hr_ctrl_range() synthesizes
+// value-dependent ranges for unbounded hints, which would flip a control
+// between slider and button as its value moved.
+bool isBypassControl(const HrCtrl &hc, float lo, float hi)
+{
+    return QLatin1String(hc.name) == QLatin1String("Bypass")
+        && (hc.hint & LADSPA_HINT_BOUNDED_BELOW) != 0
+        && (hc.hint & LADSPA_HINT_BOUNDED_ABOVE) != 0
+        && lo == 0.0f && hi == 1.0f;
+}
+
+// Live bypass flags. The seven plugins built on the shared glue publish
+// `running`/`bypassed` ints under `pseq` in their shared file; speechfit
+// has no such int there, but its meter file publishes `bypassed` at the
+// tail. The reads below are read-only maps of the files the plugins
+// themselves write — hururack never writes them. Returns -1 when no live
+// value is readable (file absent, plugin idle/stopped), so callers fall
+// back to the value stored in rack.conf.
+//
+// Offsets are offsetof()s measured against each plugin's own shared
+// header (pseq/running/bypassed are consecutive ints, so one offset
+// suffices) and gated on the file magic, so a schema bump in a plugin
+// fails closed to the rack.conf value instead of reading garbage. A
+// plugin schema change must update the matching row here.
+struct LiveBypassSpec {
+    const char *label;
+    const char *envVar;    // explicit-path override the plugin honours
+    const char *fileBase;  // $XDG_RUNTIME_DIR/<fileBase>-<uid>.shared
+    int pseqOffset;        // offsetof(shared, pseq); speechfit: meter tail
+    unsigned int magic;    // shared-file magic
+    bool fromMeter;        // speechfit: read the SfMeter tail instead
+};
+const LiveBypassSpec kLiveBypassSpecs[] = {
+    { "hurusat_sat",      "HURUSAT_SHARED",     "hurusat",     512,  0x48535539u, false },
+    { "flexeq_eq",        "FLEXEQ_SHARED",      "flexeq",      732,  0x46455132u, false },
+    { "huruverb_reverb",  "HURUVERB_SHARED",    "huruverb",    320,  0x48565632u, false },
+    { "huruexciter_ax",   "HURUEXCITER_SHARED", "huruexciter", 128,  0x48584537u, false },
+    { "hurumeter_meter",  "HURUMETER_SHARED",   "hurumeter",   52,   0x48554d31u, false },
+    { "hurukey_synth",    "HURUKEY_SHARED",     "hurukey",     136,  0x484b5931u, false },
+    { "hurusampler",      "HURUSAMPLER_SHARED", "hurusampler", 4660, 0x48534d31u, false },
+    { "speechfit_stereo", "SPEECHFIT_SHARED",   "speechfit",   156,  0x53464d31u, true  },
+};
+
+int readLiveBypass(const LiveBypassSpec &sp)
+{
+    QString path;
+    if (sp.envVar) {
+        const QByteArray env = qgetenv(sp.envVar);
+        if (!env.isEmpty()) path = QString::fromLocal8Bit(env);
+    }
+    if (path.isEmpty()) {
+        const QString dir = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+        if (dir.isEmpty()) return -1;
+        if (sp.fromMeter) {
+            const QByteArray meter = qgetenv("SPEECHFIT_METER");
+            path = !meter.isEmpty() ? QString::fromLocal8Bit(meter)
+                                    : dir + QStringLiteral("/speechfit-meter-sink");
+        } else {
+            path = dir + QStringLiteral("/") + QString::fromLatin1(sp.fileBase)
+                 + QStringLiteral("-%1.shared").arg(QString::number(::getuid()));
+        }
+    }
+    const int fd = ::open(qPrintable(path), O_RDONLY);
+    if (fd < 0) return -1;
+    struct stat st {};
+    int result = -1;
+    if (::fstat(fd, &st) == 0 && st.st_size > 0) {
+        const size_t len = static_cast<size_t>(st.st_size);
+        void *mem = ::mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, 0);
+        if (mem != MAP_FAILED) {
+            const auto *bytes = static_cast<const char *>(mem);
+            const auto *u32 = reinterpret_cast<const uint32_t *>(bytes);
+            if (sp.fromMeter) {
+                // SfMeter (speechfit_dsp.h): magic, seq, active, ...,
+                // applied[18], bypassed (offset measured against the
+                // header). sf_meter_bypass() publishes with a single seq
+                // bump, but the processing publish bumps before and after,
+                // so an even, stable seq means no writer is mid-publish.
+                if (u32[0] == sp.magic) { // SF_METER_MAGIC
+                    const unsigned s1 = u32[1];
+                    if (!(s1 & 1u)) {
+                        const int off = sp.pseqOffset;
+                        if (off + 4 <= static_cast<int>(len)) {
+                            const int *p = reinterpret_cast<const int *>(bytes + off);
+                            const int val = *p != 0 ? 1 : 0;
+                            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                            if (u32[1] == s1) result = val;
+                        }
+                    }
+                }
+            } else if (u32[0] == sp.magic) {
+                // pseq, running, bypassed: consecutive ints under the
+                // publish seqlock. A stopped plugin publishes running=0,
+                // which fails closed to the rack.conf value.
+                const int off = sp.pseqOffset;
+                if (off + 12 <= static_cast<int>(len)) {
+                    const auto *pseq = reinterpret_cast<const uint32_t *>(bytes + off);
+                    const int *running = reinterpret_cast<const int *>(bytes + off + 4);
+                    const int *bypassed = reinterpret_cast<const int *>(bytes + off + 8);
+                    const unsigned s1 = *pseq;
+                    if (!(s1 & 1u)) {
+                        const int run = *running;
+                        const int byp = *bypassed;
+                        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                        if (*pseq == s1 && run != 0) result = byp != 0 ? 1 : 0;
+                    }
+                }
+            }
+            ::munmap(mem, len);
+        }
+    }
+    ::close(fd);
+    return result;
+}
 }  // namespace
 
 RackModel::RackModel(QObject *parent) : QObject(parent)
@@ -36,6 +158,37 @@ RackModel::RackModel(QObject *parent) : QObject(parent)
     m_saveTimer.setSingleShot(true);
     connect(&m_saveTimer, &QTimer::timeout, this, &RackModel::flushSave);
     m_saveClock.start();
+
+    // Live bypass flags (README "Live edits"): STDMETHOD read-only poll so
+    // the header button tracks what the running plugin reports, not just
+    // what rack.conf says. Cheap: one stat+mmap per owned slot per tick.
+    m_livePoll.setInterval(500);
+    connect(&m_livePoll, &QTimer::timeout, this, [this] {
+        if (m_demo) return;
+        bool changed = false;
+        for (int i = 0; i < m_rack.count; ++i) {
+            const int live = liveBypassed(QString::fromLatin1(m_rack.slot[i].label));
+            if (live < 0) continue;
+            QVariantMap m = m_slots.value(i).toMap();
+            if (m.value(QStringLiteral("bypassed")).toBool() != (live != 0)) {
+                m.insert(QStringLiteral("bypassed"), live != 0);
+                m_slots[i] = m;
+                changed = true;
+            }
+        }
+        if (changed) emit slotsChanged();
+    });
+    m_livePoll.start();
+
+    // rack.conf is written by `hururack set` too (speechfit-gui's preset
+    // path). Watch it and reload on external edits, so our own saves never
+    // write a stale in-memory copy over them. Our saves re-arm the watch
+    // (hr_rack_save renames over the path, which drops the watch).
+    connect(&m_stateWatcher, &QFileSystemWatcher::fileChanged, this, [this](const QString &path) {
+        if (m_demo) return;
+        m_stateWatcher.addPath(path); // rename-over dropped it; re-arm
+        reloadState();
+    });
 
     HrCatalog cat;
     char err[256] = "";
@@ -83,6 +236,11 @@ void RackModel::setStatus(const QString &s)
 
 void RackModel::reloadState()
 {
+    // An external edit (the watcher, below) wins over a pending throttled
+    // save: flushing it would write our stale copy back over theirs. Only
+    // an explicit reloadState() caller mid-drag hits this, and the drag's
+    // next tick re-applies its value on top of the fresh state.
+    if (m_savePending) { m_savePending = false; m_saveTimer.stop(); }
     m_descCache.clear();
     if (!m_demo && hr_rack_load(&m_rack) != 0)
         setStatus(QStringLiteral("cannot read the rack state file — check its permissions"));
@@ -91,6 +249,31 @@ void RackModel::reloadState()
     buildMaps();
     emit slotsChanged();
     emit clockChanged();
+    armStateWatch();
+}
+
+void RackModel::armStateWatch()
+{
+    if (m_demo) return;
+    char path[HR_PATH_LEN] = "";
+    if (hr_rack_path(path, sizeof(path)) != 0) return;
+    const QString p = QString::fromLocal8Bit(path);
+    if (m_stateWatcher.files().contains(p)) return;
+    m_stateWatcher.addPath(p);
+}
+
+int RackModel::liveBypassed(const QString &label) const
+{
+    for (const LiveBypassSpec &sp : kLiveBypassSpecs) {
+        if (label == QLatin1String(sp.label)) return readLiveBypass(sp);
+    }
+    return -1;
+}
+
+bool RackModel::editorInstalled(const QString &editor) const
+{
+    return !editor.isEmpty()
+        && !QStandardPaths::findExecutable(editor).isEmpty();
 }
 
 QVariantMap RackModel::slotMap(int i) const
@@ -124,14 +307,20 @@ QVariantMap RackModel::slotMap(int i) const
 
     QVariantList ctrls;
     // A slot whose plugin has its own window (flexeq, speechfit, ...)
-    // edits every parameter there; the rack card only carries the bypass
-    // toggle and the reorder buttons.
-    const bool hasEditor = !editor.isEmpty();
+    // edits every parameter there; the rack card only carries bypass /
+    // edit / ↑ / ↓ / remove. Only suppress the sliders when that editor
+    // binary is actually installed — otherwise the generic sliders are
+    // the only way to edit the slot at all.
+    const bool hasEditor = editorInstalled(editor);
     bool hasBypass = false;
     int bypassIndex = -1;
     bool bypassed = false;
     if (havePlugin) {
         name = QString::fromLatin1(p.name);
+        // The running plugin's published bypass (its shared file) wins over
+        // the stored rack.conf value when readable: the header button must
+        // show what the audio is actually doing.
+        const int live = liveBypassed(QString::fromLatin1(s.label));
         for (int c = 0; c < p.n_ctrl && c < HR_MAX_CTRL; ++c) {
             const HrCtrl &hc = p.ctrl[c];
             float v = hr_ctrl_default(&hc, kFs);
@@ -142,12 +331,14 @@ QVariantMap RackModel::slotMap(int i) const
             // Bypass is rendered as a highlighted button in the slot header
             // (the same yellow `bypass: on/off` the plugin windows use),
             // never as a 0..1 slider among the generic controls. Matched by
-            // name + a 0..1 range, so any LADSPA "Bypass" port qualifies,
-            // including speechfit's control 18 (port 22).
-            if (QLatin1String(hc.name) == QLatin1String("Bypass") && lo <= 0.0f && hi >= 1.0f) {
+            // name + the descriptor's own bounded 0..1 range, so any
+            // LADSPA "Bypass" port qualifies (speechfit's control 18,
+            // port 22, included) — a wider or unbounded "Bypass" stays a
+            // slider, where its range remains editable.
+            if (isBypassControl(hc, lo, hi)) {
                 hasBypass = true;
                 bypassIndex = c;
-                bypassed = v > 0.5f;
+                bypassed = live >= 0 ? (live != 0) : (v > 0.5f);
                 continue;
             }
             if (hasEditor) continue; // owned by the plugin's own window
@@ -184,6 +375,21 @@ static int saveIfLive(HrRack *r, bool demo)
 {
     if (demo) return 0;
     return hr_rack_save(r);
+}
+
+// Re-read rack.conf into m_rack without rebuilding the maps. Called at the
+// top of the mutators when no throttled save is pending, so an edit always
+// applies to the freshest on-disk state — `hururack set` (speechfit-gui's
+// preset path) edits the same file, and a stale in-memory copy written back
+// whole would silently undo those edits. While a save IS pending (middle
+// of a slider drag) we skip it: reloading would drop the in-flight tick,
+// and the watcher reload below handles external edits during a drag.
+void RackModel::refreshState()
+{
+    if (m_demo || m_savePending) return;
+    HrRack fresh;
+    memset(&fresh, 0, sizeof(fresh));
+    if (hr_rack_load(&fresh) == 0) m_rack = fresh;
 }
 
 // Slider drags fire setControl per pixel: save the first edit immediately,
@@ -240,6 +446,14 @@ void RackModel::addPlugin(const QString &label, const QString &plugin)
                       .arg(label).arg(p.n_in).arg(p.n_out));
         return;
     }
+    // refreshState() reloads rack.conf wholesale, which would drop the
+    // clock profile setClockRate() has only staged in m_rack (the ctl owns
+    // the on-disk write, asynchronously). Re-stamp it after the reload.
+    const int stagedRate = m_clockRate;
+    const int stagedQuantum = m_clockQuantum;
+    refreshState();
+    m_rack.rate = stagedRate;
+    m_rack.quantum = stagedQuantum;
     const int idx = hr_rack_add(&m_rack, &p, kFs);
     if (idx < 0) {
         setStatus(QStringLiteral("rack is full (max %1 slots)").arg(HR_MAX_SLOTS));
@@ -258,6 +472,12 @@ void RackModel::addPlugin(const QString &label, const QString &plugin)
 void RackModel::removeSlot(int index)
 {
     if (index < 0 || index >= m_rack.count) return;
+    const int stagedRate = m_clockRate;
+    const int stagedQuantum = m_clockQuantum;
+    refreshState();
+    m_rack.rate = stagedRate;
+    m_rack.quantum = stagedQuantum;
+    if (index < 0 || index >= m_rack.count) return;
     const QString lbl = QString::fromLatin1(m_rack.slot[index].label);
     hr_rack_remove(&m_rack, index);
     if (saveIfLive(&m_rack, m_demo) != 0) {
@@ -272,6 +492,11 @@ void RackModel::removeSlot(int index)
 
 void RackModel::moveSlot(int index, int dir)
 {
+    const int stagedRate = m_clockRate;
+    const int stagedQuantum = m_clockQuantum;
+    refreshState();
+    m_rack.rate = stagedRate;
+    m_rack.quantum = stagedQuantum;
     if (hr_rack_move(&m_rack, index, dir) != 0) return;
     if (saveIfLive(&m_rack, m_demo) != 0) {
         setStatus(QStringLiteral("could not write the rack state file"));
@@ -285,6 +510,16 @@ void RackModel::moveSlot(int index, int dir)
 
 void RackModel::setControl(int slot, int ctrlIndex, double value)
 {
+    if (slot < 0 || slot >= m_rack.count) return;
+    // Edit the freshest on-disk state (see refreshState): a bypass-button
+    // click after speechfit-gui rewrote the slot must not restore the old
+    // preset from our stale copy. The staged clock profile survives the
+    // reload (see addPlugin).
+    const int stagedRate = m_clockRate;
+    const int stagedQuantum = m_clockQuantum;
+    refreshState();
+    m_rack.rate = stagedRate;
+    m_rack.quantum = stagedQuantum;
     if (slot < 0 || slot >= m_rack.count) return;
     if (hr_rack_set(&m_rack, slot, ctrlIndex, (float)value) != 0) return;
     scheduleSave();

@@ -194,16 +194,21 @@ hururack-gui --status
 - **Add bar**: scanned stereo LADSPA catalog (ComboBox) + `add`.
 - **Slot cards**: `#n`, label, plugin name; a `bypass: on/off` button
   (yellow while bypassed, exactly like the one inside the plugins) for
-  every slot whose plugin has a Bypass port — it writes that plugin's own
-  Bypass control, never a 0..1 slider; `edit` on every slot (starts
-  hurusat-gui / flexeq-gui / speechfit-gui / huruverb-gui / hurukey-gui /
-  huruexciter-gui / hurumeter-gui / hurusampler-gui when that plugin is in the
-  rack, or reports that a generic LADSPA has no dedicated window), `↑`/`↓`
-  reorder, `remove`. A slot with its own editor window shows no generic
-  sliders at all — speechfit included: edit it in speechfit-gui, where the
-  values go live through its shared file. Only a generic LADSPA slot keeps
-  one slider per control, with log or integer handling from the range hints
-  and text readout.
+  every slot whose plugin has a hint-bounded 0..1 Bypass port — it writes
+  that plugin's own Bypass control, never a 0..1 slider; `edit` on every
+  slot (starts hurusat-gui / flexeq-gui / speechfit-gui / huruverb-gui /
+  hurukey-gui / huruexciter-gui / hurumeter-gui / hurusampler-gui when that
+  plugin is in the rack, or reports that a generic LADSPA has no dedicated
+  window), `↑`/`↓` reorder, `remove`. A slot with its own editor window
+  shows no generic sliders at all — speechfit included: edit it in
+  speechfit-gui (its parameters publish live to the running plugin, and
+  the rack.conf copy it rewrites takes effect on the next apply). Only a
+  generic LADSPA slot keeps one slider per control, with log or integer
+  handling from the range hints and text readout. The window re-reads
+  rack.conf when another process writes it (`hururack set`, a hand edit),
+  so a save here never overwrites those edits with a stale copy; and a
+  running own-plugin's bypass button follows the flag its shared file
+  publishes, falling back to the stored value when the chain is off.
 - **Footer**: `in:`/`out:` device pickers (lists from `hururack-ctl
   sources|sinks`, refresh button; selecting one runs `hururack-ctl
   input|output <name>`, which restarts the chain), `chain: on/off` button
@@ -211,7 +216,7 @@ hururack-gui --status
   polls `status` every 3 s), a `bypass: on/off` button while the chain is
   installed (runs `hururack-ctl bypass|use` — instant, no restart; the state
   indicator then reads "bypassed — direct to hardware"), `apply (restart)`
-  when a generic control was changed while the chain is live (runs
+  when a control was changed while the chain is live (runs
   `hururack-ctl reload`), chain state indicator, status line. Structural
   edits while live (add/remove/move) stay behind `apply (restart)`.
 - `--demo` renders 3 slots in memory without touching the state file.
@@ -267,10 +272,11 @@ hururack-gui --status
 
 ## Limits (v1)
 
-- Applying edits restarts PipeWire (~2 s): add/remove/reorder and generic
-  control changes are batched behind `apply (restart)` in the window.
-  Bypass, re-routing, and the live quantum pin never restart; the graph
-  itself (node list, generic controls) still only changes on restart.
+- Applying edits restarts PipeWire (~2 s): add/remove/reorder and control
+  changes (generic sliders, per-slot bypass buttons) are batched behind
+  `apply (restart)` in the window. The footer's true bypass, re-routing,
+  and the live quantum pin never restart; the graph itself (node list,
+  control-port values) still only changes on restart.
   In bypass, a generator slot keeps the idle chain processing its own
   sound (CPU cost only — playback streams are not routed through it).
 - Controls of third-party plugins are stored in `rack.conf` and emitted into
