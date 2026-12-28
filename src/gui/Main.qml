@@ -168,7 +168,10 @@ ApplicationWindow {
             delegate: Rectangle {
                 id: slotCard
                 width: slotList.width
-                height: 46 + ctlFlow.height
+                // A slot with its own editor window (speechfit included)
+                // shows no generic sliders, so its card is header-height:
+                // edit / bypass / ↑ / ↓ / remove only.
+                height: slotCard.slotData.controls.length > 0 ? 46 + ctlFlow.height : 46
                 radius: 4
                 color: theme.darkBackground
                 border.color: theme.lighterBackground
@@ -203,6 +206,33 @@ ApplicationWindow {
                         color: theme.muted
                         elide: Text.ElideRight
                         Layout.fillWidth: true
+                    }
+                    // Per-slot bypass: a highlighted button exactly like the
+                    // one inside the plugins (yellow fill while bypassed),
+                    // not a 0..1 slider. Writes the plugin's own Bypass
+                    // control through the same edit path as the sliders, so
+                    // it lands in rack.conf and applies on the next restart.
+                    Rectangle {
+                        objectName: "bypass_" + slotCard.slotIndex
+                        visible: slotCard.slotData.hasBypass === true
+                        width: 104; height: 24; radius: 3
+                        color: slotCard.slotData.bypassed === true ? theme.yellow : theme.lighterBackground
+                        Text {
+                            anchors.centerIn: parent
+                            text: "bypass: " + (slotCard.slotData.bypassed === true ? "on" : "off")
+                            font.family: theme.fontFamily
+                            font.pixelSize: 11
+                            color: slotCard.slotData.bypassed === true ? theme.darkBackground : theme.foreground
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                if (slotCard.slotData.bypassIndex >= 0)
+                                    rack.setControl(slotCard.slotIndex, slotCard.slotData.bypassIndex,
+                                                    slotCard.slotData.bypassed === true ? 0 : 1)
+                            }
+                        }
                     }
                     Rectangle {
                         objectName: "edit_" + slotCard.slotIndex
@@ -263,8 +293,14 @@ ApplicationWindow {
                     }
                 }
 
+                // Generic controls only: a slot with its own editor window
+                // (speechfit included) keeps just edit / bypass / ↑ / ↓ /
+                // remove here — its sliders would only fight the real
+                // window's shared-mmap edits. Bypass is the header button
+                // above, so it never appears here either.
                 Flow {
                     id: ctlFlow
+                    visible: slotCard.slotData.controls.length > 0
                     x: 10; y: 42
                     width: parent.width - 20
                     spacing: 14

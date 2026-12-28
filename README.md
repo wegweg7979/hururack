@@ -192,12 +192,18 @@ hururack-gui --status
 ```
 
 - **Add bar**: scanned stereo LADSPA catalog (ComboBox) + `add`.
-- **Slot cards**: `#n`, label, plugin name; `edit` on every slot (starts
+- **Slot cards**: `#n`, label, plugin name; a `bypass: on/off` button
+  (yellow while bypassed, exactly like the one inside the plugins) for
+  every slot whose plugin has a Bypass port — it writes that plugin's own
+  Bypass control, never a 0..1 slider; `edit` on every slot (starts
   hurusat-gui / flexeq-gui / speechfit-gui / huruverb-gui / hurukey-gui /
   huruexciter-gui / hurumeter-gui / hurusampler-gui when that plugin is in the
   rack, or reports that a generic LADSPA has no dedicated window), `↑`/`↓`
-  reorder, `remove`; one slider per LADSPA control, with
-  log or integer handling from the range hints and text readout.
+  reorder, `remove`. A slot with its own editor window shows no generic
+  sliders at all — speechfit included: edit it in speechfit-gui, where the
+  values go live through its shared file. Only a generic LADSPA slot keeps
+  one slider per control, with log or integer handling from the range hints
+  and text readout.
 - **Footer**: `in:`/`out:` device pickers (lists from `hururack-ctl
   sources|sinks`, refresh button; selecting one runs `hururack-ctl
   input|output <name>`, which restarts the chain), `chain: on/off` button
@@ -252,10 +258,12 @@ hururack-gui --status
   "Sample Rate"), descriptors and port names mapped (including amp_stereo's
   interleaved "Input (Left)/(Right)" and Gain control), graph logs all six
   `linking s0:… -> s1:… -> s2:… -> s3:…` links, no unexpected host errors.
-- `bin/gui-test`: model tests (catalog + add, generic control edit written to
-  state, reorder/remove, demo does not write state, chain toggle + dirty/apply
-  against a fake `hururack-ctl`), QML wiring (controls present, clicking remove
-  drops a slot), offscreen render.
+- `bin/gui-test`: model tests (catalog + add, per-slot bypass as a button
+  rather than a slider — incl. speechfit's control 18, generic control edit
+  written to state, reorder/remove, demo does not write state,
+  chain toggle + dirty/apply against a fake `hururack-ctl`), QML wiring
+  (controls present, clicking remove drops a slot, clicking a slot's
+  bypass button toggles its Bypass control), offscreen render.
 
 ## Limits (v1)
 

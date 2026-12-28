@@ -123,6 +123,13 @@ QVariantMap RackModel::slotMap(int i) const
     }
 
     QVariantList ctrls;
+    // A slot whose plugin has its own window (flexeq, speechfit, ...)
+    // edits every parameter there; the rack card only carries the bypass
+    // toggle and the reorder buttons.
+    const bool hasEditor = !editor.isEmpty();
+    bool hasBypass = false;
+    int bypassIndex = -1;
+    bool bypassed = false;
     if (havePlugin) {
         name = QString::fromLatin1(p.name);
         for (int c = 0; c < p.n_ctrl && c < HR_MAX_CTRL; ++c) {
@@ -132,6 +139,18 @@ QVariantMap RackModel::slotMap(int i) const
                 if (s.ctrl_idx[k] == c) { v = s.ctrl_val[k]; break; }
             float lo, hi;
             hr_ctrl_range(&hc, kFs, v, &lo, &hi);
+            // Bypass is rendered as a highlighted button in the slot header
+            // (the same yellow `bypass: on/off` the plugin windows use),
+            // never as a 0..1 slider among the generic controls. Matched by
+            // name + a 0..1 range, so any LADSPA "Bypass" port qualifies,
+            // including speechfit's control 18 (port 22).
+            if (QLatin1String(hc.name) == QLatin1String("Bypass") && lo <= 0.0f && hi >= 1.0f) {
+                hasBypass = true;
+                bypassIndex = c;
+                bypassed = v > 0.5f;
+                continue;
+            }
+            if (hasEditor) continue; // owned by the plugin's own window
             QVariantMap cm;
             cm.insert(QStringLiteral("index"), c);
             cm.insert(QStringLiteral("name"), QString::fromLatin1(hc.name));
@@ -149,6 +168,9 @@ QVariantMap RackModel::slotMap(int i) const
     m.insert(QStringLiteral("name"), name);
     m.insert(QStringLiteral("controls"), ctrls);
     m.insert(QStringLiteral("editor"), editor);
+    m.insert(QStringLiteral("hasBypass"), hasBypass);
+    m.insert(QStringLiteral("bypassIndex"), bypassIndex);
+    m.insert(QStringLiteral("bypassed"), bypassed);
     return m;
 }
 

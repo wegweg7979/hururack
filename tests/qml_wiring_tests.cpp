@@ -29,6 +29,7 @@ private slots:
     void rackControlsPresent();
     void removeButtonDropsSlot();
     void clockPickersPresent();
+    void slotBypassButtonToggles();
 };
 
 void QmlWiringTests::initTestCase()
@@ -67,8 +68,16 @@ void QmlWiringTests::rackControlsPresent()
     QQuickItem *root = window->contentItem();
     for (const char *name : {"addPicker", "addButton", "slotList", "chainButton", "bypassButton", "inputPicker", "outputPicker", "devicesRefresh", "applyButton"})
         QVERIFY2(findByName(root, QString::fromLatin1(name)), name);
-    // demo has 3 slots; slot 1 (flexeq) has a Bypass control slider
-    QVERIFY2(findByName(root, QStringLiteral("ctrl_1_0")), "flexeq control slider not found");
+    // Bypass is a highlighted button on each slot card (bypass_0/1/2),
+    // never a 0..1 slider: the demo's own slots (hurusat, flexeq) have no
+    // generic controls left, so no ctrl_* slider exists for them. The
+    // generic amp_stereo in slot 2 keeps its real Gain slider.
+    for (int i = 0; i < rack.slotCount(); ++i)
+        QVERIFY2(findByName(root, QStringLiteral("bypass_%1").arg(i)),
+                 qPrintable(QStringLiteral("bypass button for slot %1 not found").arg(i)));
+    QVERIFY2(findByName(root, QStringLiteral("ctrl_2_0")), "amp_stereo Gain slider not found");
+    QVERIFY2(!findByName(root, QStringLiteral("ctrl_0_0")), "hurusat Bypass must not be a slider");
+    QVERIFY2(!findByName(root, QStringLiteral("ctrl_1_0")), "flexeq Bypass must not be a slider");
     // The device pickers track the model through the Binding object (a plain
     // currentIndex binding would be dead after the first activation), and the
     // demo seed fills them without touching the host session.
@@ -151,6 +160,36 @@ void QmlWiringTests::clockPickersPresent()
     QCOMPARE(buffer->property("currentIndex").toInt(), 2);
     QCOMPARE(rate->property("currentText").toString(), QStringLiteral("48000 Hz"));
     QCOMPARE(buffer->property("currentText").toString(), QStringLiteral("256 frames"));
+}
+
+void QmlWiringTests::slotBypassButtonToggles()
+{
+    QTemporaryDir tmp;
+    qputenv("XDG_CONFIG_HOME", (tmp.path() + "/config").toUtf8());
+    qputenv("XDG_RUNTIME_DIR", tmp.path().toUtf8());
+    qputenv("HURURACK_RACK", (tmp.path() + "/config/hururack/rack.conf").toUtf8());
+
+    RackModel rack;
+    rack.demoSeed();
+    Theme theme(QStringLiteral("/nonexistent"));
+    QQmlApplicationEngine engine;
+    QQuickWindow *window = loadWindow(rack, theme, engine);
+    QVERIFY2(window, "Main.qml failed to load");
+
+    // flexeq (slot 1) starts unbypassed; clicking its card button writes
+    // control 0 = 1 ('bypass: on'), clicking again writes 0.
+    QCOMPARE(rack.slotList()[1].toMap().value("label").toString(), QStringLiteral("flexeq_eq"));
+    QCOMPARE(rack.slotList()[1].toMap().value("bypassed").toBool(), false);
+    QQuickItem *btn = findByName(window->contentItem(), QStringLiteral("bypass_1"));
+    QVERIFY(btn);
+    QVERIFY(btn->property("visible").toBool());
+    const QPointF center = btn->mapToScene(QPointF(btn->width() / 2, btn->height() / 2));
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center.toPoint());
+    QTest::qWait(150);
+    QCOMPARE(rack.slotList()[1].toMap().value("bypassed").toBool(), true);
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center.toPoint());
+    QTest::qWait(150);
+    QCOMPARE(rack.slotList()[1].toMap().value("bypassed").toBool(), false);
 }
 
 QTEST_MAIN(QmlWiringTests)

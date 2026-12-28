@@ -18,6 +18,7 @@ private slots:
 
     void catalogAndAdd();
     void editorsCoverOwnPlugins();
+    void slotBypassIsAButtonNotASlider();
     void editMoveRemove();
     void demoDoesNotWriteState();
     void chainToggleDryRun();
@@ -64,9 +65,13 @@ void GuiTests::catalogAndAdd()
     QCOMPARE(rack.slotCount(), 1);
     QCOMPARE(rack.slotList()[0].toMap().value("label").toString(), QStringLiteral("hurusat_sat"));
     QCOMPARE(rack.slotList()[0].toMap().value("editor").toString(), QStringLiteral("hurusat-gui"));
+    // hurusat's only control is Bypass: it is a highlighted button on the
+    // slot card, not a 0..1 slider, so the generic control list is empty.
     const QVariantList ctrls = rack.slotList()[0].toMap().value("controls").toList();
-    QCOMPARE(ctrls.size(), 1);
-    QCOMPARE(ctrls[0].toMap().value("name").toString(), QStringLiteral("Bypass"));
+    QCOMPARE(ctrls.size(), 0);
+    QCOMPARE(rack.slotList()[0].toMap().value("hasBypass").toBool(), true);
+    QCOMPARE(rack.slotList()[0].toMap().value("bypassIndex").toInt(), 0);
+    QCOMPARE(rack.slotList()[0].toMap().value("bypassed").toBool(), false);
 
     rack.addPlugin(eq.value("label").toString(), eq.value("plugin").toString());
     QCOMPARE(rack.slotCount(), 2);
@@ -94,6 +99,40 @@ void GuiTests::editorsCoverOwnPlugins()
         ++checked;
     }
     QVERIFY2(checked > 0, "none of the own plugins with editors were found");
+}
+
+void GuiTests::slotBypassIsAButtonNotASlider()
+{
+    // Every slot with a Bypass port exposes it as the card's highlighted
+    // button (hasBypass/bypassIndex/bypassed), never as a generic slider.
+    // speechfit is the extreme case: 19 controls in the descriptor, but it
+    // has its own editor window (speechfit-gui, live through the shared
+    // file), so the rack card carries no sliders for it at all — only the
+    // bypass button on control 18 (port 22) plus edit/↑/↓/remove.
+    RackModel rack;
+    const QVariantMap sf = findAvail(rack.available(), QStringLiteral("speechfit_stereo"));
+    if (sf.isEmpty()) QSKIP("speechfit_stereo not in the scanned catalog");
+    rack.addPlugin(sf.value("label").toString(), sf.value("plugin").toString());
+    const QVariantMap slot = rack.slotList()[0].toMap();
+    QCOMPARE(slot.value("label").toString(), QStringLiteral("speechfit_stereo"));
+    QCOMPARE(slot.value("editor").toString(), QStringLiteral("speechfit-gui"));
+    QCOMPARE(slot.value("hasBypass").toBool(), true);
+    QCOMPARE(slot.value("bypassIndex").toInt(), 18); // port 22, after the 18 effects
+    QCOMPARE(slot.value("bypassed").toBool(), false);
+    QCOMPARE(slot.value("controls").toList().size(), 0);
+
+    // The button writes the plugin's own Bypass control through setControl,
+    // so the toggle lands in rack.conf like any other control edit.
+    rack.setControl(0, slot.value("bypassIndex").toInt(), 1.0);
+    QCOMPARE(rack.slotList()[0].toMap().value("bypassed").toBool(), true);
+    QFile f(qgetenv("HURURACK_RACK"));
+    QVERIFY(f.open(QIODevice::ReadOnly));
+    const QByteArray text = f.readAll();
+    f.close();
+    QVERIFY2(text.contains("control = 18 1"),
+             qPrintable(QStringLiteral("bypass toggle not stored (got: %1)").arg(QString::fromLocal8Bit(text))));
+    rack.setControl(0, 18, 0.0);
+    QCOMPARE(rack.slotList()[0].toMap().value("bypassed").toBool(), false);
 }
 
 void GuiTests::editMoveRemove()
