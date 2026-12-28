@@ -124,6 +124,17 @@ bash bin/gui-test           # Qt tests + offscreen window render
   `pw-metadata` (`pipewire-utils`) — on an image without it the command says
   which package is missing, and `HURURACK_LATENCY` at emit time is the
   persistent way to set the quantum instead.
+- **Persistent clock profile** (`hururack-ctl rate|buffer`, or the window's
+  `rate`/`buffer` pickers): stores a forced graph rate and/or a pinned
+  quantum in `rack.conf` and emits the owned `90-hururack-clock.conf`
+  (`default.clock.rate` + single-entry `allowed-rates`; `quantum = min =
+  max`). Choosing 48000 forces every connected device to resample to it —
+  pick a rate your output device actually offers. `buffer 256` pins the
+  graph at 256 frames with no negotiation and sizes the chain's
+  `node.latency` request to match. Each half releases independently
+  (`rate auto` / `buffer auto`); auto/auto removes the clock config, and
+  `off` removes it too. Selection stores only while the chain is off and
+  restarts PipeWire while it is live, like the input/output pickers.
 
 ## Input and output selection
 
@@ -269,7 +280,9 @@ hururack-gui --status
 - Uninstall: `hururack-ctl off`, then remove the installed files
   (`hururack`, `hururack-ctl`, `hururack-gui`, desktop entry, icon) and,
   if wanted, `~/.config/hururack/`, `~/.local/state/hururack/` and
-  `~/.config/pipewire/pipewire.conf.d/90-hururack-sink.conf`.
+  `~/.config/pipewire/pipewire.conf.d/90-hururack-sink.conf` and, when a
+  clock profile was selected, `90-hururack-clock.conf` beside it (`off`
+  removes both).
 - Mono-only LADSPA labels are not offered (stereo chain only). Source
   inputs are likewise treated as stereo (mono sources upmix).
 - Changing input/output restarts PipeWire (~2 s): the capture target and

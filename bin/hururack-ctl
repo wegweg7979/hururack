@@ -224,9 +224,9 @@ set_clock_half() {
     out=$("$BIN" --set-clock "$rate" "$quantum" 2>&1) || die "$out"
     echo "$out"
     if [ -f "$CONF" ]; then
-        if [ -f "$CLOCK_CONF" ] || [ "$rate" != 0 ] || [ "$quantum" != 0 ]; then
-            write_clock_conf
-        fi
+        # apply_live re-emits the clock config (and removes it at auto/auto)
+        # before the chain config, so the pinned buffer also sizes this
+        # restart's node.latency request.
         apply_live
     else
         echo "stored; enable the chain with: hururack-ctl on (the clock config installs then)"
