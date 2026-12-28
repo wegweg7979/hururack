@@ -210,9 +210,10 @@ ApplicationWindow {
                     }
                     // Per-slot bypass: a highlighted button exactly like the
                     // one inside the plugins (yellow fill while bypassed),
-                    // not a 0..1 slider. Writes the plugin's own Bypass
-                    // control through the same edit path as the sliders, so
-                    // it lands in rack.conf and applies on the next restart.
+                    // not a 0..1 slider. Toggles the plugin's own Bypass
+                    // control: stored in rack.conf immediately and sent live
+                    // (hururack-ctl bypass-slot, no restart), falling back to
+                    // the apply (restart) path if the live send fails.
                     Rectangle {
                         objectName: "bypass_" + slotCard.slotIndex
                         visible: slotCard.slotData.hasBypass === true
@@ -232,12 +233,13 @@ ApplicationWindow {
                         MouseArea {
                             anchors.fill: parent
                             cursorShape: Qt.PointingHandCursor
-                            // The click toggles the stored control while the
-                            // label shows live state, converging on the next apply.
+                            // The click toggles the stored control (the label
+                            // shows live state when the plugin publishes it)
+                            // and tries the live flip immediately.
                             onClicked: {
                                 if (slotCard.slotData.bypassIndex >= 0)
-                                    rack.setControl(slotCard.slotIndex, slotCard.slotData.bypassIndex,
-                                                    slotCard.slotData.bypassed === true ? 0 : 1)
+                                    rack.setSlotBypass(slotCard.slotIndex,
+                                                       !(slotCard.slotData.bypassed === true))
                             }
                         }
                     }

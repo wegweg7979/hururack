@@ -81,6 +81,11 @@ public:
     Q_INVOKABLE void removeSlot(int index);
     Q_INVOKABLE void moveSlot(int index, int dir);
     Q_INVOKABLE void setControl(int slot, int ctrlIndex, double value);
+    // Toggle a slot's own Bypass control: stored in rack.conf immediately,
+    // then sent live through hururack-ctl bypass-slot (no PipeWire restart).
+    // Falls back to the apply (restart) path, with the value already stored,
+    // when the live send fails.
+    Q_INVOKABLE void setSlotBypass(int slot, bool on);
     Q_INVOKABLE void apply();
     Q_INVOKABLE void toggleChain();
     Q_INVOKABLE void toggleBypass();

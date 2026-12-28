@@ -612,6 +612,32 @@ void RackModel::setControl(int slot, int ctrlIndex, double value)
     }
 }
 
+void RackModel::setSlotBypass(int slot, bool on)
+{
+    if (slot < 0 || slot >= m_rack.count) return;
+    refreshState();
+    if (slot < 0 || slot >= m_rack.count) {
+        buildMaps();
+        emit slotsChanged();
+        return;
+    }
+    const int idx = slotList().value(slot).toMap().value(QStringLiteral("bypassIndex"), -1).toInt();
+    if (idx < 0) return;
+    if (hr_rack_set(&m_rack, slot, idx, on ? 1.0f : 0.0f) != 0) return;
+    // rack.conf is the source of truth for the next restart, so persist the
+    // single value right away (no slider throttle) before attempting the
+    // live send. A failed live send then still applies on the next apply.
+    if (saveStateNow() != 0) {
+        setStatus(QStringLiteral("could not write the rack state file"));
+        return;
+    }
+    buildMaps();
+    emit slotsChanged();
+    if (m_demo) return; // offscreen render: memory only, never the session
+    runCtl(QStringLiteral("bypass-slot"), QStringLiteral("toggling slot bypass live…"), false,
+           QStringList{QString::number(slot), on ? QStringLiteral("on") : QStringLiteral("off")});
+}
+
 void RackModel::apply()
 {
     if (!m_chainOn) {
@@ -835,7 +861,12 @@ void RackModel::runCtl(const QString &action, const QString &busyText, bool stru
             emit slotsChanged();
             emit clockChanged();
         }
-        setStatus(QStringLiteral("hururack-ctl is not available (install it with 'make install')"));
+        if (action == QLatin1String("bypass-slot")) {
+            if (m_chainOn && !m_dirty) { m_dirty = true; emit dirtyChanged(); }
+            setStatus(QStringLiteral("live bypass failed — press apply (restart)"));
+        } else {
+            setStatus(QStringLiteral("hururack-ctl is not available (install it with 'make install')"));
+        }
         p->deleteLater();
     });
     connect(p, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
@@ -884,6 +915,10 @@ void RackModel::finishCtl(QProcess *p, int rc, const QString &action)
             emit slotsChanged();
             emit clockChanged();
         }
+    } else if (action == QLatin1String("bypass-slot") && rc != 0) {
+        // The value was already stored: keep it for the next restart and
+        // point at the apply path, overriding the raw ctl stderr below.
+        if (m_chainOn && !m_dirty) { m_dirty = true; emit dirtyChanged(); }
     } else if (action == QLatin1String("reload") && rc != 0) {
         /* chain stays whatever it was; the status line tells the story */
     }
@@ -892,7 +927,9 @@ void RackModel::finishCtl(QProcess *p, int rc, const QString &action)
         emit dirtyChanged();
     }
     emit chainChanged();
-    if (rc != 0)
+    if (action == QLatin1String("bypass-slot") && rc != 0)
+        setStatus(QStringLiteral("live bypass failed — press apply (restart)"));
+    else if (rc != 0)
         setStatus(err.isEmpty()
                       ? QStringLiteral("hururack-ctl %1 failed (rc %2)").arg(action).arg(rc)
                       : err);

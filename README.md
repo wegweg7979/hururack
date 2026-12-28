@@ -23,6 +23,7 @@ hururack-ctl sinks          # selectable outputs
 hururack-ctl input NAME     # tap that source through the rack (input system = default)
 hururack-ctl output NAME    # play the rack to that sink
 hururack-ctl bypass         # true bypass: straight to hardware, no restart (use = back in)
+hururack-ctl bypass-slot N on|off  # toggle slot N's Bypass live (no restart, needs pwset)
 hururack-ctl latency 256    # pin the graph quantum live (latency auto releases)
 hururack-ctl rate 48000     # force the graph sample rate (rate auto releases)
 hururack-ctl buffer 256     # pin the graph quantum (buffer auto releases)
@@ -66,10 +67,11 @@ bash bin/gui-test           # Qt tests + offscreen window render
   of PipeWire's 1024-frame default quantum; `$HURURACK_LATENCY` frames, `0`
   disables the request). Control values come from state, falling back to
   LADSPA default hints (SAMPLE_RATE hints scaled at 48 kHz).
-- **`hururack-ctl`**: `on|off|use|unuse|bypass|latency|retarget|output|input|sources|sinks|reload|status` with the same
+- **`hururack-ctl`**: `on|off|use|unuse|bypass|bypass-slot|latency|retarget|output|input|sources|sinks|reload|status` with the same
   restart recipe as the other chains (reset-failed, 2.1 s cadence floor, verify
   all three systemd units active), plus `init|list|available|add|remove|move|set`.
-  `bypass`/`use`/`unuse` and `latency` never restart PipeWire (see below).
+  `bypass`/`use`/`unuse`, `bypass-slot` and `latency` never restart PipeWire
+  (see below).
   `on` refuses while an individual sink chain config (`90-hurusat-sink.conf`,
   `90-flexeq-sink.conf`, `90-speechfit-sink.conf`) is present — rack is the one
   sink chain. `HURURACK_CTL_DRYRUN=1` exercises everything without touching the
@@ -80,9 +82,11 @@ bash bin/gui-test           # Qt tests + offscreen window render
   their presets in their own shared mmap files: editing in `hurusat-gui`,
   `flexeq-gui`, or `huruverb-gui` stays live and click-free, no rack restart;
   `speechfit-gui` parameters publish live to the running plugin, while its
-  rack.conf slot copy takes effect on the next apply. Generic LADSPA
-  controls only take effect on the next reload/restart. Routing (in/out of
-  the rack) and the graph quantum are live — see the next section.
+  rack.conf slot copy takes effect on the next apply. Per-slot Bypass is
+  live through the `pwset` helper (`bypass-slot`) — see the next section.
+  Generic LADSPA controls only take effect on the next reload/restart.
+  Routing (in/out of the rack) and the graph quantum are live — see the next
+  section.
 
 ## True bypass and latency
 
@@ -96,6 +100,21 @@ bash bin/gui-test           # Qt tests + offscreen window render
   the same instant way; `off` remains the full uninstall, with its restart.
   Streams a player pinned to `rack.sink` by name in another tool stay
   pinned there; the default-sink route and all unpinned streams go direct.
+- **Per-slot Bypass, no restart** (`hururack-ctl bypass-slot N on|off`, or
+  a slot card's `bypass:` button): flips that slot's own 0..1 `Bypass`
+  control through the running filter-chain node's `SPA_PARAM_Props` params
+  (`"s<N>:Bypass"`) using the small native `pwset` helper. The helper is a
+  plain libpipewire client (no Qt/glib): it resolves the node by name —
+  `rack.sink` in system mode, `rack.capture` in source mode — enumerates its
+  current params and refuses an unknown key, so a bad name is an error rather
+  than a silent no-op. It needs `pipewire-devel` headers at build time
+  (`make` skips it with a note when they are absent); the runtime
+  `libpipewire-0.3` is already in the image. Generic LADSPA slots benefit
+  equally — the private-host probe also flipped `amp_stereo`'s `s1:Gain`
+  live — but the window only wires Bypass live; other controls still go
+  through apply (restart). When `pwset` is missing or the live send fails,
+  the window falls back to the apply (restart) path with the value already
+  stored in `rack.conf`.
 - **Persistent low latency**: the emitted chain ends ask for
   `node.latency = "<frames>/<fs>"` (default `256/48000`, ~5.3 ms versus
   PipeWire's 1024-frame/21 ms default). Measured in a private-host A/B (five
@@ -196,8 +215,11 @@ hururack-gui --status
 - **Add bar**: scanned stereo LADSPA catalog (ComboBox) + `add`.
 - **Slot cards**: `#n`, label, plugin name; a `bypass: on/off` button
   (yellow while bypassed, exactly like the one inside the plugins) for
-  every slot whose plugin has a hint-bounded 0..1 Bypass port — it writes
-  that plugin's own Bypass control, never a 0..1 slider; `edit` on every
+  every slot whose plugin has a hint-bounded 0..1 Bypass port — it toggles
+  that plugin's own Bypass control live (stored in `rack.conf` immediately,
+  then sent via `hururack-ctl bypass-slot`, no restart; falls back to
+  `apply (restart)` with the value already stored if the live send fails),
+  never a 0..1 slider; `edit` on every
   slot (starts hurusat-gui / flexeq-gui / speechfit-gui / huruverb-gui /
   hurukey-gui / huruexciter-gui / hurumeter-gui / hurusampler-gui when that
   plugin is in the rack, or reports that a generic LADSPA has no dedicated
@@ -256,7 +278,11 @@ hururack-gui --status
   source-mode mute resolving `rack.playback` through `wpctl status -n`
   with a stub wpctl that rejects `inspect -n`, so the id resolution works
   on an image with no pw-dump; a sink-monitor input emitted as the native
-  sink tap); porcelain
+  sink tap; `bypass-slot` dry-run: on/off print the live `pwset` line with
+  `s0:Bypass` 1/0, source mode targets `rack.capture`, a missing slot, bad
+  on/off word or a slot with no Bypass control is refused, and a dry-run
+  calls neither pwset nor wpctl and leaves `rack.conf` unchanged);
+  porcelain
   reports `bypassed=` and `input=`; refuses while an individual sink chain
   exists; refuses an empty rack; `--no-restart`; unknown option.
 - `bin/chain-check`: private PipeWire host (own runtime dir) with the emitted
@@ -274,30 +300,37 @@ hururack-gui --status
   external edit), `pendingTickSurvivesOwnSave` (throttled tick survives the
   watcher event of its own save), `liveBypassFlagWins` (stored value vs live
   bypass cache, seqlock rejection), reorder/remove, demo does not write
-  state, chain toggle + dirty/apply against a fake `hururack-ctl`, clock
-  profile), QML wiring (controls present incl. amp's hidden bypass button and
+  state, chain toggle + dirty/apply against a fake `hururack-ctl`,
+  `slotBypassLive` (live `bypass-slot 0 on/off` through a logging fake ctl,
+  stored value, and a failing ctl falling back to apply (restart) + dirty
+  with the value kept in `rack.conf`), clock profile), QML wiring (controls present incl. amp's hidden bypass button and
   demo's live-cache defaults, clicking remove drops a slot, clicking a slot's
   bypass button toggles its Bypass control), offscreen render.
 
 ## Limits (v1)
 
-- Applying edits restarts PipeWire (~2 s): add/remove/reorder and control
-  changes (generic sliders, per-slot bypass buttons) are batched behind
-  `apply (restart)` in the window. The footer's true bypass, re-routing,
-  and the live quantum pin never restart; the graph itself (node list,
-  control-port values) still only changes on restart.
+- Applying edits restarts PipeWire (~2 s): add/remove/reorder and generic
+  control changes (sliders, and any control other than the per-slot Bypass
+  button) are batched behind `apply (restart)` in the window. The per-slot
+  `bypass:` button is live through `pwset` (no restart; falls back to apply
+  when the helper or the live send fails). The footer's true bypass,
+  re-routing, and the live quantum pin never restart; the graph itself
+  (node list, other control-port values) still only changes on restart.
   In bypass, a generator slot keeps the idle chain processing its own
   sound (CPU cost only — playback streams are not routed through it).
 - Controls of third-party plugins are stored in `rack.conf` and emitted into
   the config; only plugins with their own shared-mmap bridge (hurusat,
-  flexeq, huruverb) are live without restart. speechfit parameters edited in
+  flexeq, huruverb) are live without restart, plus per-slot Bypass through
+  `pwset` (which can set any slot param live, though the window and ctl
+  expose only `bypass-slot`). speechfit parameters edited in
   speechfit-gui publish live to the running plugin, while its rack.conf slot
   copy takes effect on the next apply.
 
 ## Installing / uninstalling
 
 - CLI + ctl: `make install` (`PREFIX`/`DESTDIR` honored; ctl finds the
-  `hururack` binary next to itself, then on `PATH`).
+  `hururack` binary next to itself, then on `PATH`; `pwset` is installed
+  when built, needing `pipewire-devel` headers at build time).
 - GUI: `make install-gui`, or from the CMake build,
   `cmake --install build` (binary, desktop entry, icon; needs Qt6
   development files, or use `bin/gui-build`'s container).

@@ -29,6 +29,7 @@ private slots:
     void editMoveRemove();
     void demoDoesNotWriteState();
     void chainToggleDryRun();
+    void slotBypassLive();
     void clockProfile();
 
 private:
@@ -107,6 +108,41 @@ struct PathGuard {
     }
     ~PathGuard() { qputenv("PATH", old); }
 };
+
+// Fake hururack-ctl for the chain/bypass paths: state is markers under
+// XDG_CONFIG_HOME; every invocation's argv is appended to logPath. With
+// failBypass the bypass-slot subcommand exits 1 with stderr text.
+static QString writeFakeCtl(const QString &binDir, const QString &logPath, bool failBypass)
+{
+    QDir().mkpath(binDir);
+    const QString ctl = binDir + "/hururack-ctl";
+    QFile s(ctl);
+    if (!s.open(QIODevice::WriteOnly)) return {};
+    const QByteArray log = logPath.toUtf8();
+    s.write("#!/bin/sh\n"
+            "echo \"$*\" >> \"" + log + "\"\n"
+            "conf=\"$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/90-hururack-sink.conf\"\n"
+            "case \"$1\" in\n"
+            "  status) byp=0; [ -f \"$(dirname \"$conf\")/bypassed.marker\" ] && byp=1; inp=system; [ -f \"$(dirname \"$conf\")/input.marker\" ] && inp=$(cat \"$(dirname \"$conf\")/input.marker\"); if [ \"$2\" = \"--porcelain\" ]; then if [ -f \"$conf\" ]; then echo \"chain_on=1\"; else echo \"chain_on=0\"; fi; echo \"bypassed=$byp\"; echo \"input=$inp\"; echo \"target=dryrun.sink\"; elif [ -f \"$conf\" ]; then echo \"conf:     $conf\"; else echo \"conf:     (none)\"; fi ;;\n"
+            "  sources) printf 'alsa_input.pci.hw-mic\\tBuilt-in Microphone\\n' ;;\n"
+            "  sinks) printf 'dryrun.sink\\tDry-run Sink\\n' ;;\n"
+            "  input) mkdir -p \"$(dirname \"$conf\")\"; printf '%s' \"$2\" > \"$(dirname \"$conf\")/input.marker\"; echo \"input -> $2 (chain restarting)\" ;;\n"
+            "  output) echo \"output -> $2 (chain restarting)\" ;;\n"
+            "  on) mkdir -p \"$(dirname \"$conf\")\"; rm -f \"$(dirname \"$conf\")/bypassed.marker\"; echo x > \"$conf\"; echo \"hururack chain enabled\" ;;\n"
+            "  off) rm -f \"$conf\" \"$(dirname \"$conf\")/bypassed.marker\"; echo \"removed hururack config\" ;;\n"
+            "  bypass) mkdir -p \"$(dirname \"$conf\")\"; touch \"$(dirname \"$conf\")/bypassed.marker\"; echo \"bypassed: all streams go straight to hardware\" ;;\n"
+            "  use) rm -f \"$(dirname \"$conf\")/bypassed.marker\"; echo \"default sink -> rack\" ;;\n"
+            "  reload) echo \"rewrote chain\" ;;\n"
+            "  rate|buffer) echo \"$1=$2\" ;;\n"
+            "  bypass-slot) "
+            + (failBypass
+                   ? "echo \"pwset: simulated live failure\" >&2; exit 1 ;;\n"
+                   : "echo \"slot $2 bypass $3 applied live (no restart)\" ;;\n")
+            + "esac\n");
+    s.close();
+    s.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    return ctl;
+}
 
 void GuiTests::catalogAndAdd()
 {
@@ -399,27 +435,8 @@ void GuiTests::chainToggleDryRun()
 {
     const QByteArray oldPath = qgetenv("PATH");
     const QString bin = m_tmp->path() + "/bin";
-    QVERIFY(QDir().mkpath(bin));
-    const QString ctl = bin + "/hururack-ctl";
-    QFile s(ctl);
-    QVERIFY(s.open(QIODevice::WriteOnly));
-    s.write("#!/bin/sh\n"
-            "conf=\"$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/90-hururack-sink.conf\"\n"
-            "case \"$1\" in\n"
-            "  status) byp=0; [ -f \"$(dirname \"$conf\")/bypassed.marker\" ] && byp=1; inp=system; [ -f \"$(dirname \"$conf\")/input.marker\" ] && inp=$(cat \"$(dirname \"$conf\")/input.marker\"); if [ \"$2\" = \"--porcelain\" ]; then if [ -f \"$conf\" ]; then echo \"chain_on=1\"; else echo \"chain_on=0\"; fi; echo \"bypassed=$byp\"; echo \"input=$inp\"; echo \"target=dryrun.sink\"; elif [ -f \"$conf\" ]; then echo \"conf:     $conf\"; else echo \"conf:     (none)\"; fi ;;\n"
-            "  sources) printf 'alsa_input.pci.hw-mic\\tBuilt-in Microphone\\n' ;;\n"
-            "  sinks) printf 'dryrun.sink\\tDry-run Sink\\n' ;;\n"
-            "  input) mkdir -p \"$(dirname \"$conf\")\"; printf '%s' \"$2\" > \"$(dirname \"$conf\")/input.marker\"; echo \"input -> $2 (chain restarting)\" ;;\n"
-            "  output) echo \"output -> $2 (chain restarting)\" ;;\n"
-            "  on) mkdir -p \"$(dirname \"$conf\")\"; rm -f \"$(dirname \"$conf\")/bypassed.marker\"; echo x > \"$conf\"; echo \"hururack chain enabled\" ;;\n"
-            "  off) rm -f \"$conf\" \"$(dirname \"$conf\")/bypassed.marker\"; echo \"removed hururack config\" ;;\n"
-            "  bypass) mkdir -p \"$(dirname \"$conf\")\"; touch \"$(dirname \"$conf\")/bypassed.marker\"; echo \"bypassed: all streams go straight to hardware\" ;;\n"
-            "  use) rm -f \"$(dirname \"$conf\")/bypassed.marker\"; echo \"default sink -> rack\" ;;\n"
-            "  reload) echo \"rewrote chain\" ;;\n"
-            "  rate|buffer) echo \"$1=$2\" ;;\n"
-            "esac\n");
-    s.close();
-    s.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    const QString ctlLog = m_tmp->path() + "/ctl.log";
+    QVERIFY(!writeFakeCtl(bin, ctlLog, false).isEmpty());
     qputenv("PATH", (bin + ":" + QString::fromLocal8Bit(oldPath)).toUtf8());
 
     RackModel rack;
@@ -469,6 +486,60 @@ void GuiTests::chainToggleDryRun()
     QVERIFY(rack.status().contains(QStringLiteral("removed hururack config")));
 
     qputenv("PATH", oldPath);
+}
+
+void GuiTests::slotBypassLive()
+{
+    const QByteArray oldPath = qgetenv("PATH");
+    const QString bin = m_tmp->path() + "/bin-bypass";
+    const QString logPath = m_tmp->path() + "/ctl.log";
+    QVERIFY(!writeFakeCtl(bin, logPath, false).isEmpty());
+    PathGuard pathGuard((bin + ":" + QString::fromLocal8Bit(oldPath)).toUtf8());
+
+    RackModel rack;
+    const QVariantMap eq = findAvail(rack.available(), QStringLiteral("flexeq_eq"));
+    if (eq.isEmpty()) QSKIP("flexeq_eq not in the scanned catalog");
+    rack.addPlugin(eq.value("label").toString(), eq.value("plugin").toString());
+    QCOMPARE(rack.slotList()[0].toMap().value("bypassIndex").toInt(), 0);
+    rack.toggleChain();
+    QTRY_VERIFY_WITH_TIMEOUT(rack.chainOn() && !rack.chainBusy(), 3000);
+
+    // Live toggle: stored in rack.conf, sent through bypass-slot, no dirty.
+    rack.setSlotBypass(0, true);
+    QTRY_VERIFY_WITH_TIMEOUT(!rack.chainBusy() && rack.status().contains(QStringLiteral("applied live")), 3000);
+    QFile log(logPath);
+    QVERIFY(log.open(QIODevice::ReadOnly));
+    QString calls = QString::fromLocal8Bit(log.readAll());
+    log.close();
+    QVERIFY2(calls.contains(QStringLiteral("bypass-slot 0 on")),
+             qPrintable(QStringLiteral("ctl log missing bypass-slot 0 on (got: %1)").arg(calls)));
+    QVERIFY(!rack.dirty());
+    QVERIFY2(QRegularExpression(QStringLiteral("control = 0 1(?:\\r?\\n|$)")).match(QString::fromLocal8Bit(readStateFile())).hasMatch(),
+             qPrintable(QStringLiteral("stored bypass not 1 (got: %1)").arg(QString::fromLocal8Bit(readStateFile()))));
+
+    // Toggling back off goes through the same live path.
+    rack.setSlotBypass(0, false);
+    QTRY_VERIFY_WITH_TIMEOUT(!rack.chainBusy(), 3000);
+    QVERIFY(log.open(QIODevice::ReadOnly));
+    calls = QString::fromLocal8Bit(log.readAll());
+    log.close();
+    QVERIFY2(calls.contains(QStringLiteral("bypass-slot 0 off")),
+             qPrintable(QStringLiteral("ctl log missing bypass-slot 0 off (got: %1)").arg(calls)));
+    QCOMPARE(rack.slotList()[0].toMap().value("bypassed").toBool(), false);
+
+    // Failing live send: stored value still lands in rack.conf, dirty marks
+    // the apply (restart) fallback and the status says so.
+    const QString binFail = m_tmp->path() + "/bin-bypass-fail";
+    QVERIFY(!writeFakeCtl(binFail, m_tmp->path() + "/ctl-fail.log", true).isEmpty());
+    qputenv("PATH", (binFail + ":" + QString::fromLocal8Bit(oldPath)).toUtf8());
+    rack.setSlotBypass(0, true);
+    QTRY_VERIFY_WITH_TIMEOUT(!rack.chainBusy()
+                                 && rack.dirty()
+                                 && rack.status().contains(QStringLiteral("press apply (restart)")),
+                             3000);
+    QVERIFY2(QRegularExpression(QStringLiteral("control = 0 1(?:\\r?\\n|$)")).match(QString::fromLocal8Bit(readStateFile())).hasMatch(),
+             qPrintable(QStringLiteral("stored bypass lost after failed live send (got: %1)")
+                            .arg(QString::fromLocal8Bit(readStateFile()))));
 }
 
 void GuiTests::clockProfile()

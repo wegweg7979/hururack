@@ -8,6 +8,7 @@
 #   hururack-ctl input [NAME|system] # show/select the rack input source
 #   hururack-ctl output [NAME]       # show/select the rack output sink (retarget)
 #   hururack-ctl bypass              # true bypass: route around rack.sink (no restart)
+#   hururack-ctl bypass-slot N on|off # toggle slot N's Bypass control live (no restart)
 #   hururack-ctl use | unuse         # route through / around the rack (no restart)
 #   hururack-ctl latency FRAMES|auto # pin/release the graph quantum live
 #   hururack-ctl rate [44100|48000|88200|96000|192000|auto]
@@ -77,6 +78,7 @@ filter graph is the rack slots in order: s0 -> s1 -> ...).
   hururack-ctl input [NAME|system] # show/change the rack input (restarts to apply)
   hururack-ctl output [NAME]       # show/change the rack output sink (alias: retarget)
   hururack-ctl bypass              # true bypass: streams go straight to hardware (no restart)
+  hururack-ctl bypass-slot N on|off # toggle slot N's Bypass control live (no restart)
   hururack-ctl use | unuse         # route through / around the rack (no restart)
   hururack-ctl latency FRAMES|auto # pin the graph quantum live, or release it with auto
   hururack-ctl rate [44100|48000|88200|96000|192000|auto]   # forced graph sample rate (persistent)
@@ -99,7 +101,11 @@ shared mmap files, so editing presets in their windows needs no restart.
 Bypass and latency never restart PipeWire: bypass moves the default sink and
 all playing streams to the hardware sink (the installed chain goes idle; in
 source-input mode it mutes the processed output instead), latency pins
-clock.force-quantum in the settings metadata for this session. Input and
+clock.force-quantum in the settings metadata for this session. bypass-slot
+toggles a slot's 0..1 Bypass control through the chain's running Props
+param (the pwset helper), so the plugin flips immediately with no restart;
+when pwset is unavailable (build with pipewire-devel) or the live send
+fails, use 'hururack-ctl reload' (apply — restart). Input and
 output selection rewrite the emitted config (capture target.object /
 playback node.target) and restart PipeWire to apply, like retarget.
 
@@ -524,6 +530,83 @@ latency_cmd() {
     fi
 }
 
+# Resolve the pwset helper the same way as BIN: next to this script, then
+# ~/.local/bin, then PATH. Prints the path, or nothing when absent.
+find_pwset() {
+    if [ -n "$_script_dir" ] && [ -x "$_script_dir/pwset" ]; then
+        printf '%s' "$_script_dir/pwset"
+    elif [ -x "$HOME/.local/bin/pwset" ]; then
+        printf '%s' "$HOME/.local/bin/pwset"
+    elif command -v pwset >/dev/null 2>&1; then
+        command -v pwset
+    fi
+}
+
+# Toggle slot $1's own 0..1 Bypass control through the running filter-chain
+# node's SPA_PARAM_Props params (key "s<N>:Bypass"), no restart. The helper
+# resolves the node by name and refuses an unknown key; the rest of the
+# chain stays untouched.
+bypass_slot_cmd() {
+    local slot="${1:-}" word="${2:-}" key state val kind line desc
+    need "$BIN"
+    case "$slot" in ''|*[!0-9]*) die "usage: hururack-ctl bypass-slot N on|off" ;; esac
+    case "$word" in
+        on)  state=1 ;;
+        off) state=0 ;;
+        *) die "usage: hururack-ctl bypass-slot N on|off" ;;
+    esac
+    if [ "${3:-}" != "" ]; then
+        die "usage: hururack-ctl bypass-slot N on|off"
+    fi
+    key="s${slot}:Bypass"
+    # Describe is a pure state-file read, so it runs in dry-run too and a
+    # slot with no 0..1 Bypass control is refused before anything is sent.
+    desc=$("$BIN" --describe "$slot" 2>&1) || die "$desc"
+    line=$(printf '%s\n' "$desc" | awk '
+        $1 ~ /^[0-9]+$/ && $2 == "Bypass" && $3 == "0..1" {
+            kind = "float"
+            for (i = 5; i <= NF; i++) if ($i == "int") kind = "int"
+            print $1, kind; exit
+        }')
+    [ -n "$line" ] || die "slot $slot has no 0..1 Bypass control"
+    kind="${line#* }"
+    if [ "$kind" = int ]; then
+        val="$state"
+    else
+        val="${state}.0"
+    fi
+    # Capture node name: system mode is rack.sink; source mode emits
+    # rack.capture (read from the emitted config, not assumed).
+    local node=rack.sink
+    if [ "$(cur_input)" != system ]; then
+        local in
+        in=$(cur_input)
+        node=$("$BIN" --emit-conf --input "$in" 2>/dev/null | awk '
+            /capture\.props = \{/ { incap = 1; next }
+            incap && /node\.name[ \t]*=/ {
+                if (match($0, /"[^"]*"/)) {
+                    print substr($0, RSTART + 1, RLENGTH - 2)
+                    exit
+                }
+            }
+            incap && /\}/ { incap = 0 }')
+        [ -n "$node" ] || die "could not determine the chain capture node name"
+    fi
+    if [ "$DRYRUN" = 1 ]; then
+        echo "dry-run: pwset $node \"$key\" $val"
+        return 0
+    fi
+    local helper id out
+    helper=$(find_pwset)
+    if [ -z "$helper" ]; then
+        die "pwset not found (build with pipewire-devel: make) — use 'hururack-ctl reload' to apply"
+    fi
+    id=$(status_node_id "$node")
+    [ -n "$id" ] || die "node $node not found (chain off?)"
+    out=$("$helper" "$node" "$key" "$val" 2>&1) || die "$out"
+    echo "slot $slot bypass $word applied live (no restart)"
+}
+
 # 1 when the chain is installed but bypassed: in system mode the default
 # sink is not the rack; in source mode the rack.playback output is muted.
 # Anything unknown reads as 0, never as bypassed.
@@ -682,6 +765,9 @@ reload)
     ;;
 bypass)
     bypass_cmd
+    ;;
+bypass-slot)
+    bypass_slot_cmd "${args[0]:-}" "${args[1]:-}" "${args[2]:-}"
     ;;
 latency)
     latency_cmd "${args[0]:-}"

@@ -406,6 +406,47 @@ out=$("$ctl" status 2>&1) || bad "status failed: $out"
 expect 'slots:    ' "$out" "status reports the slots"
 expect 'conf:     (none)' "$out" "status reports the config as absent after off"
 
+# --- bypass-slot: per-slot Bypass live through pwset (dry-run here) ---
+# Seed a small dedicated rack: flexeq (slot 0, Bypass control 0 has the
+# int suffix) and amp_stereo (slot 1, no Bypass port at all).
+bps_rack="$tmp/bypass-rack.conf"
+HURURACK_RACK="$bps_rack" "$HOME/.local/bin/hururack" add flexeq_eq >/dev/null
+HURURACK_RACK="$bps_rack" "$HOME/.local/bin/hururack" add amp_stereo >/dev/null
+export HURURACK_RACK="$bps_rack"
+bps_before=$(sha256sum "$bps_rack" | awk '{print $1}')
+# A stub pwset/wpctl that log: a dry-run must never resolve the node id or
+# call the helper (nothing here touches the session).
+bps_bin="$tmp/bypass-bin"
+mkdir -p "$bps_bin"
+cat > "$bps_bin/pwset" <<'PWSETEOF'
+#!/bin/sh
+echo "pwset $*" >> "${BPS_LOG:-/dev/null}"
+PWSETEOF
+cat > "$bps_bin/wpctl" <<'BPSWPCTLEOF'
+#!/bin/sh
+echo "wpctl $*" >> "${BPS_LOG:-/dev/null}"
+BPSWPCTLEOF
+chmod +x "$bps_bin/pwset" "$bps_bin/wpctl"
+bps_log="$tmp/bypass-calls.log"
+: > "$bps_log"
+out=$(HURURACK_CTL_DRYRUN_WRITE=0 PATH="$bps_bin:$PATH" BPS_LOG="$bps_log" "$ctl" bypass-slot 0 on 2>&1) || bad "bypass-slot 0 on dry-run failed: $out"
+expect 'dry-run: pwset rack.sink "s0:Bypass" 1' "$out" "bypass-slot 0 on prints the live pwset line (dry-run)"
+out=$(HURURACK_CTL_DRYRUN_WRITE=0 PATH="$bps_bin:$PATH" BPS_LOG="$bps_log" "$ctl" bypass-slot 0 off 2>&1) || bad "bypass-slot 0 off dry-run failed: $out"
+expect 'dry-run: pwset rack.sink "s0:Bypass" 0' "$out" "bypass-slot 0 off prints the live pwset line (dry-run)"
+[ ! -s "$bps_log" ] && ok "bypass-slot dry-run touches neither pwset nor wpctl" || bad "bypass-slot dry-run called: $(cat "$bps_log")"
+bps_after=$(sha256sum "$bps_rack" | awk '{print $1}')
+[ "$bps_before" = "$bps_after" ] && ok "bypass-slot dry-run leaves rack.conf unchanged" || bad "bypass-slot dry-run changed rack.conf"
+# Source mode resolves the capture node name from the emitted config.
+printf 'alsa_input.testmic\n' > "$XDG_STATE_HOME/hururack/input"
+out=$(HURURACK_CTL_DRYRUN_WRITE=0 "$ctl" bypass-slot 0 on 2>&1) || bad "bypass-slot source-mode dry-run failed: $out"
+expect 'dry-run: pwset rack.capture "s0:Bypass" 1' "$out" "bypass-slot dry-run in source mode targets rack.capture"
+printf 'system\n' > "$XDG_STATE_HOME/hururack/input"
+if out=$("$ctl" bypass-slot 99 on 2>&1); then bad "bypass-slot 99 succeeded"; else expect 'no slot 99' "$out" "bypass-slot on a missing slot dies naming the slot"; fi
+if out=$("$ctl" bypass-slot 0 maybe 2>&1); then bad "bypass-slot 0 maybe succeeded"; else expect 'usage: hururack-ctl bypass-slot N on|off' "$out" "bypass-slot rejects a bad on/off word"; fi
+if out=$("$ctl" bypass-slot 0 2>&1); then bad "bypass-slot with no on/off succeeded"; else expect 'usage: hururack-ctl bypass-slot N on|off' "$out" "bypass-slot requires its on|off argument"; fi
+if out=$("$ctl" bypass-slot 1 on 2>&1); then bad "bypass-slot on amp (no Bypass) succeeded"; else expect 'slot 1 has no 0..1 Bypass control' "$out" "bypass-slot on a slot without Bypass names the missing control"; fi
+unset HURURACK_RACK
+
 # --- real dry-run (WRITE unset) must be read-only: rate/buffer/off ---
 # The whole suite above runs with WRITE=1, which would mask a leaked write.
 # Re-run the clock commands with WRITE unset against the sandbox tree and
