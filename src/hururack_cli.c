@@ -321,7 +321,8 @@ int main(int argc, char **argv)
         char *e1 = NULL, *e2 = NULL;
         long rate = strtol(argv[2], &e1, 10);
         long quantum = strtol(argv[3], &e2, 10);
-        if (!e1 || *e1 || !e2 || *e2 || !hr_clock_rate_valid((int)rate) ||
+        if (!e1 || e1 == argv[2] || *e1 || !e2 || e2 == argv[3] || *e2 ||
+            !hr_clock_rate_valid((int)rate) ||
             rate != (long)(int)rate || !hr_clock_quantum_valid((int)quantum) ||
             quantum != (long)(int)quantum) {
             fprintf(stderr,

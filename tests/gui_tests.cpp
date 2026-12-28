@@ -251,6 +251,58 @@ void GuiTests::clockProfile()
     QCOMPARE(rack.clockRate(), 48000);
     rack.setClockQuantum(999);
     QCOMPARE(rack.clockQuantum(), 256);
+
+    // Regression for the stale m_rack bug: a valid picker change must move
+    // the HrRack the GUI saves from, or the next slider/add save rewrites
+    // rack.conf with the old profile. The ctl subprocess also stores it;
+    // here the state save is the observable. (chain off: no restart path,
+    // and a fake ctl keeps the real session out of it.)
+    const QByteArray oldPath = qgetenv("PATH");
+    const QString bin = m_tmp->path() + "/bin2";
+    QVERIFY(QDir().mkpath(bin));
+    QFile s(bin + "/hururack-ctl");
+    QVERIFY(s.open(QIODevice::WriteOnly));
+    s.write("#!/bin/sh\n"
+            "echo \"$*\" >> \"" + (m_tmp->path() + "/ctl.log").toUtf8() + "\"\n"
+            "case \"$1\" in\n"
+            "  rate|buffer) echo \"$1=$2\" ;;\n"
+            "  status) echo \"chain_on=0\"; echo \"bypassed=0\"; echo \"input=system\"; echo \"rate=48000\"; echo \"quantum=256\"; echo \"clock_live=0\" ;;\n"
+            "  sources|sinks) : ;;\n"
+            "esac\n");
+    s.close();
+    s.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    qputenv("PATH", (bin + ":" + QString::fromLocal8Bit(oldPath)).toUtf8());
+
+    rack.setClockRate(96000);
+    QCOMPARE(rack.clockRate(), 96000);
+    QTRY_VERIFY_WITH_TIMEOUT(!rack.chainBusy(), 3000);
+    QVERIFY(rack.status().contains(QStringLiteral("rate=96000")));
+
+    rack.setClockQuantum(512);
+    QCOMPARE(rack.clockQuantum(), 512);
+    QTRY_VERIFY_WITH_TIMEOUT(!rack.chainBusy(), 3000);
+
+    // A save from a slot edit must carry the new profile, not the load-time one.
+    const QVariantMap hs = findAvail(rack.available(), QStringLiteral("hurusat_sat"));
+    QVERIFY(!hs.isEmpty());
+    rack.addPlugin(hs.value("label").toString(), hs.value("plugin").toString());
+    QFile state(qgetenv("HURURACK_RACK"));
+    QVERIFY(state.open(QIODevice::ReadOnly));
+    const QByteArray text = state.readAll();
+    state.close();
+    QVERIFY2(text.contains("rate = 96000"),
+             qPrintable(QStringLiteral("rack.conf lost the picked rate (got: %1)").arg(QString::fromLocal8Bit(text))));
+    QVERIFY2(text.contains("quantum = 512"),
+             qPrintable(QStringLiteral("rack.conf lost the picked buffer")));
+
+    QFile log(m_tmp->path() + "/ctl.log");
+    QVERIFY(log.open(QIODevice::ReadOnly));
+    const QString calls = QString::fromLocal8Bit(log.readAll());
+    log.close();
+    QVERIFY(calls.contains(QStringLiteral("rate 96000")));
+    QVERIFY(calls.contains(QStringLiteral("buffer 512")));
+
+    qputenv("PATH", oldPath);
 }
 
 QTEST_MAIN(GuiTests)

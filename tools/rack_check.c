@@ -314,6 +314,51 @@ int main(void)
     unsetenv("HURURACK_LATENCY");
     unsetenv("HURURACK_FS");
 
+    /* a forced rate sizes the latency fraction (256/96000, not 256/48000) */
+    check(hr_rack_set_clock(&r3, 96000, 256) == 0, "set a 96 kHz profile on the emitter rack");
+    unsetenv("HURURACK_LATENCY");
+    reset_file(f);
+    check(hr_emit_conf(f, &r3, "hw.sink", err, sizeof(err)) == 0 &&
+          (slurp(f, out, 65536), strstr(out, "\"256/96000\"") != NULL &&
+           strstr(out, "\"256/48000\"") == NULL),
+          "forced 96000 rate sizes node.latency as 256/96000");
+    check(hr_rack_set_clock(&r3, 0, 0) == 0, "restore auto/auto on the emitter rack");
+
+    /* owned clock config emitter: shapes + auto/auto */
+    {
+        HrRack cr;
+        memset(&cr, 0, sizeof(cr));
+        cr.rate = 48000; cr.quantum = 256;
+        reset_file(f);
+        check(hr_emit_clock_conf(f, &cr) == 0 &&
+              (slurp(f, out, 65536),
+               strstr(out, "default.clock.rate          = 48000") != NULL &&
+               strstr(out, "default.clock.allowed-rates = [ 48000 ]") != NULL &&
+               strstr(out, "default.clock.quantum       = 256") != NULL &&
+               strstr(out, "default.clock.min-quantum   = 256") != NULL &&
+               strstr(out, "default.clock.max-quantum   = 256") != NULL),
+              "clock config carries rate + allowed-rates + pinned quantum");
+        cr.rate = 0;
+        reset_file(f);
+        check(hr_emit_clock_conf(f, &cr) == 0 &&
+              (slurp(f, out, 65536),
+               strstr(out, "default.clock.rate") == NULL &&
+               strstr(out, "default.clock.quantum       = 256") != NULL),
+              "quantum-only profile emits no rate lines");
+        cr.rate = 48000; cr.quantum = 0;
+        reset_file(f);
+        check(hr_emit_clock_conf(f, &cr) == 0 &&
+              (slurp(f, out, 65536),
+               strstr(out, "default.clock.rate          = 48000") != NULL &&
+               strstr(out, "default.clock.quantum") == NULL),
+              "rate-only profile emits no quantum lines");
+        cr.rate = 0; cr.quantum = 0;
+        reset_file(f);
+        check(hr_emit_clock_conf(f, &cr) == 1 &&
+              (slurp(f, out, 65536), out[0] == 0),
+              "auto/auto emits nothing (return 1, empty output)");
+    }
+
     /* ---- input selection: source mode taps a source, no virtual sink ---- */
     reset_file(f);
     check(hr_emit_conf_ex(f, &r3, "hw.sink", "alsa_input.testmic", err, sizeof(err)) == 0 &&

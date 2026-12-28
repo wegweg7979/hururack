@@ -212,7 +212,7 @@ hururack-gui --status
 
 ## Verification (`make check`)
 
-- `tools/rack_check` (66 checks with the fixture): catalog scans our plugins and system LADSPAs,
+- `tools/rack_check` (74+ checks with the fixture): catalog scans our plugins and system LADSPAs,
   sorted, stereo-only, reads hurusat's port names and Bypass default; state
   add/save/reload/move/set round-trip, atomic save, strict load (non-finite
   and duplicate control lines, unreadable file); emitted config has node names `s0/s1`,

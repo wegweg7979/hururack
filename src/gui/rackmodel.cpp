@@ -353,7 +353,9 @@ void RackModel::setClockRate(int rate)
     if (m_chainBusy) return;
     if (!hr_clock_rate_valid(rate) || rate == m_clockRate) return;
     m_clockRate = rate;
+    m_rack.rate = rate; // every GUI save writes m_rack: keep it in step with the ctl's store
     emit clockChanged();
+    if (m_demo) return; // offscreen render: update memory only, never the session
     runCtl(QStringLiteral("rate"),
            m_chainOn
                ? QStringLiteral("setting graph rate — PipeWire restarts, audio drops ~2 s…")
@@ -366,7 +368,9 @@ void RackModel::setClockQuantum(int quantum)
     if (m_chainBusy) return;
     if (!hr_clock_quantum_valid(quantum) || quantum == m_clockQuantum) return;
     m_clockQuantum = quantum;
+    m_rack.quantum = quantum; // see setClockRate
     emit clockChanged();
+    if (m_demo) return;
     runCtl(QStringLiteral("buffer"),
            m_chainOn
                ? QStringLiteral("pinning buffer — PipeWire restarts, audio drops ~2 s…")
@@ -578,8 +582,8 @@ void RackModel::refreshChain()
         if (m_chainOn != on) { m_chainOn = on; emit chainChanged(); }
         if (m_bypassed != byp) { m_bypassed = byp; emit chainChanged(); }
         bool clockDirty = false;
-        if (rate >= 0 && m_clockRate != rate) { m_clockRate = rate; clockDirty = true; }
-        if (quantum >= 0 && m_clockQuantum != quantum) { m_clockQuantum = quantum; clockDirty = true; }
+        if (rate >= 0 && m_clockRate != rate) { m_clockRate = rate; m_rack.rate = rate; clockDirty = true; }
+        if (quantum >= 0 && m_clockQuantum != quantum) { m_clockQuantum = quantum; m_rack.quantum = quantum; clockDirty = true; }
         if (m_clockLive != clockLive) { m_clockLive = clockLive; clockDirty = true; }
         if (clockDirty) emit clockChanged();
         bool devChanged = false;
@@ -600,6 +604,8 @@ void RackModel::demoSeed()
     memset(&m_rack, 0, sizeof(m_rack));
     m_clockRate = 48000;
     m_clockQuantum = 256;
+    m_rack.rate = 48000;
+    m_rack.quantum = 256;
     m_clockLive = true;
     HrCatalog cat;
     char err[256] = "";

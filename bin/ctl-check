@@ -68,6 +68,7 @@ expect 'media.class      = "Audio/Sink"' "$(cat "$conf")" "capture side is an Au
 # --- mission-critical clock profile: rate/buffer (dry-run writes for real here) ---
 clock_conf="$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/90-hururack-clock.conf"
 [ -f "$clock_conf" ] && bad "clock config present before any rate/buffer selection" || ok "no clock config while the profile is auto/auto"
+# (Real dry-run is read-only — proven separately below with WRITE unset.)
 out=$("$ctl" rate 2>&1) || bad "rate (bare) failed: $out"
 expect 'rate=0 quantum=0' "$out" "rate with no argument reports the stored profile"
 # Changing the profile while live rewrites both configs and restarts — and
@@ -100,7 +101,16 @@ expect 'rate=48000' "$out" "porcelain reports rate="
 expect 'quantum=256' "$out" "porcelain reports quantum="
 expect 'clock_live=1' "$out" "porcelain reports clock_live=1"
 out=$("$ctl" status 2>&1) || bad "status failed: $out"
-expect 'clock:.*48000.*256' "$out" "status shows the clock profile"
+expect 'clock:.*48000.*256.*installed' "$out" "status shows the clock profile (installed)"
+# Re-selecting the stored profile must not cost a restart (like input/output).
+out=$("$ctl" rate 48000 2>&1) || bad "rate re-select failed: $out"
+expect 'already stored (no restart)' "$out" "re-selecting the stored rate is a no-op"
+reject 'restarting PipeWire' "$out" "re-selecting the stored rate does not restart PipeWire"
+# Forced 96 kHz: the latency fraction denominator must follow the rate.
+out=$("$ctl" rate 96000 2>&1) || bad "rate 96000 failed: $out"
+expect '256/96000' "$(cat "$conf")" "forced 96000 sizes node.latency as 256/96000 (not 256/48000)"
+expect 'default.clock.rate.*96000' "$(cat "$clock_conf")" "clock config forces 96000"
+out=$("$ctl" rate 48000 2>&1) || bad "rate 48000 (restore) failed: $out"
 # changing the profile while live rewrites both configs and restarts
 out=$("$ctl" buffer 512 2>&1) || bad "buffer 512 while live failed: $out"
 expect 'restarting PipeWire' "$out" "buffer while the chain is live restarts to apply"
@@ -395,6 +405,21 @@ expect 'conf=' "$out" "porcelain reports conf="
 out=$("$ctl" status 2>&1) || bad "status failed: $out"
 expect 'slots:    ' "$out" "status reports the slots"
 expect 'conf:     (none)' "$out" "status reports the config as absent after off"
+
+# --- real dry-run (WRITE unset) must be read-only: rate/buffer/off ---
+# The whole suite above runs with WRITE=1, which would mask a leaked write.
+# Re-run the clock commands with WRITE unset against the sandbox tree and
+# assert rack.conf and both configs are byte-identical afterwards.
+"$ctl" on >/dev/null 2>&1 || bad "on (dry-run probe setup) failed"
+"$ctl" rate 48000 >/dev/null 2>&1 || bad "rate 48000 (dry-run probe setup) failed"
+before_hash=$(cat "$XDG_CONFIG_HOME/hururack/rack.conf" "$conf" "$clock_conf" 2>/dev/null | sha256sum)
+out=$(HURURACK_CTL_DRYRUN_WRITE=0 "$ctl" rate 96000 2>&1) || bad "dry-run rate failed: $out"
+expect 'dry-run: would store rate=96000' "$out" "real dry-run rate reports the would-store line"
+after_hash=$(cat "$XDG_CONFIG_HOME/hururack/rack.conf" "$conf" "$clock_conf" 2>/dev/null | sha256sum)
+[ "$before_hash" = "$after_hash" ] && ok "real dry-run rate leaves state and configs untouched" || bad "real dry-run rate changed state/configs"
+out=$(HURURACK_CTL_DRYRUN_WRITE=0 "$ctl" off 2>&1) || bad "dry-run off failed: $out"
+expect 'dry-run: would remove' "$out" "real dry-run off reports the would-remove line"
+[ -f "$conf" ] && [ -f "$clock_conf" ] && ok "real dry-run off deletes neither config" || bad "real dry-run off deleted a config"
 
 [ "$fail" = 0 ] && echo "all ctl checks passed"
 exit $fail

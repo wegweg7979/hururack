@@ -104,7 +104,7 @@ int hr_rack_load(HrRack *r)
                     r->quantum = (int)v;
             }
         } else if (!strcmp(key, "slot")) {
-            if (r->count >= HR_MAX_SLOTS) break;
+            if (r->count >= HR_MAX_SLOTS) { cur = -1; continue; } /* keep reading: clock lines may follow */
             char label[HR_LABEL_LEN], plug[HR_PATH_LEN];
             char *sp = val;
             while (*sp && !isspace((unsigned char)*sp)) sp++;

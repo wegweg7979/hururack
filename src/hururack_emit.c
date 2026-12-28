@@ -151,7 +151,7 @@ int hr_emit_conf_ex(FILE *out, const HrRack *r, const char *target,
         fprintf(out, "%s%s", i ? " -> " : " ", r->slot[i].label);
     fprintf(out, ")\n");
     const int lat = hr_latency_frames();
-    const int fs = hr_default_fs();
+    const int fs = r->rate > 0 ? r->rate : hr_default_fs(); /* a forced graph rate sizes the latency fraction */
     if (lat > 0)
         fprintf(out, "# node latency request: %d/%d frames (~%.1f ms; $HURURACK_LATENCY)\n\n",
                 lat, fs, lat * 1000.0 / fs);
@@ -185,10 +185,10 @@ int hr_emit_conf_ex(FILE *out, const HrRack *r, const char *target,
         if (pl[i].n_ctrl > 0) {
             fprintf(out, "                        control = {\n");
             for (int c = 0; c < pl[i].n_ctrl; ++c) {
-                float v = hr_ctrl_default(&pl[i].ctrl[c], hr_default_fs());
+                float v = hr_ctrl_default(&pl[i].ctrl[c], fs);
                 for (int k = 0; k < s->n_ctrl; ++k)
                     if (s->ctrl_idx[k] == c) { v = s->ctrl_val[k]; break; }
-                if (!isfinite(v)) v = hr_ctrl_default(&pl[i].ctrl[c], hr_default_fs());
+                if (!isfinite(v)) v = hr_ctrl_default(&pl[i].ctrl[c], fs);
                 if (!isfinite(v)) v = 0.0f;
                 if (hr_ctrl_is_integer(&pl[i].ctrl[c]))
                     fprintf(out, "                            %d = %d\n", c, (int)(v + (v < 0 ? -0.5f : 0.5f)));

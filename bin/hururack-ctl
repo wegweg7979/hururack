@@ -221,6 +221,15 @@ set_clock_half() {
     rate=$(printf '%s' "$prof" | sed -n 's/.*rate=\([0-9][0-9]*\).*/\1/p'); [ -n "$rate" ] || rate=0
     quantum=$(printf '%s' "$prof" | sed -n 's/.*quantum=\([0-9][0-9]*\).*/\1/p'); [ -n "$quantum" ] || quantum=0
     if [ "$half" = rate ]; then rate="$val"; else quantum="$val"; fi
+    if [ "$rate" = "$(printf '%s' "$prof" | sed -n 's/.*rate=\([0-9][0-9]*\).*/\1/p')" ] \
+       && [ "$quantum" = "$(printf '%s' "$prof" | sed -n 's/.*quantum=\([0-9][0-9]*\).*/\1/p')" ]; then
+        echo "$prof already stored (no restart)"
+        return 0
+    fi
+    if [ "$DRYRUN" = 1 ] && [ "${HURURACK_CTL_DRYRUN_WRITE:-0}" != 1 ]; then
+        echo "dry-run: would store rate=$rate quantum=$quantum in the rack clock profile"
+        return 0
+    fi
     out=$("$BIN" --set-clock "$rate" "$quantum" 2>&1) || die "$out"
     echo "$out"
     if [ -f "$CONF" ]; then
@@ -350,11 +359,14 @@ write_clock_conf() {
         return 0
     fi
     mkdir -p "$CONF_DIR" || die "cannot create $CONF_DIR"
-    local tmp="$CLOCK_CONF.tmp.$$" q
-    if q=$("$BIN" --clock-profile 2>/dev/null) && [ -n "$q" ]; then :; fi
+    local tmp="$CLOCK_CONF.tmp.$$" prof
+    prof=$(clock_profile)
+    if [ -z "$prof" ]; then
+        die "cannot read the rack clock profile (missing hururack binary or unreadable state); refusing to guess auto/auto and delete $CLOCK_CONF"
+    fi
     if "$BIN" --emit-clock-conf > "$tmp" 2>/dev/null; then
         local lat
-        lat=$(printf '%s' "$q" | sed -n 's/.*quantum=\([0-9][0-9]*\).*/\1/p')
+        lat=$(printf '%s' "$prof" | sed -n 's/.*quantum=\([0-9][0-9]*\).*/\1/p')
         [ -n "$lat" ] && [ "$lat" != 0 ] && export HURURACK_LATENCY="$lat"
         mv "$tmp" "$CLOCK_CONF" || { rm -f "$tmp"; die "could not install $CLOCK_CONF"; }
         echo "wrote $CLOCK_CONF"
@@ -549,10 +561,11 @@ route_after_apply() {
 # Apply the current state to a live chain: rewrite config, restart, re-route.
 # $1 optionally overrides the recorded input (the caller is changing it).
 apply_live() {
-    local input="${1:-$(cur_input)}" target
+    local input="${1:-$(cur_input)}" target prof
     target=$(cat "$STATE_DIR/target" 2>/dev/null || hw_sink_name)
     [ -n "$target" ] || die "no hardware sink recorded for the chain (run: hururack-ctl output NAME)"
-    if [ -f "$CLOCK_CONF" ] || [ -n "$("$BIN" --clock-profile 2>/dev/null)" ]; then
+    prof=$(clock_profile)
+    if [ -f "$CLOCK_CONF" ] || [ "$prof" != "rate=0 quantum=0" ]; then
         write_clock_conf
     fi
     write_conf "$target" "$input"
@@ -618,6 +631,7 @@ on)
     input="$input_opt"
     [ -n "$input" ] || input=$(cur_input)
     [ "$input" = system ] || validate_device sources "$input"
+    need "$BIN"
     write_clock_conf
     write_conf "$target" "$input"
     if [ "$norestart" = 1 ]; then
@@ -642,10 +656,13 @@ off)
         echo "chain is not installed; nothing to remove"
         exit 0
     fi
-    rm -f "$CONF" "$CLOCK_CONF"
-    echo "removed hururack config"
-    if [ "$DRYRUN" != 1 ] || [ "${HURURACK_CTL_DRYRUN_WRITE:-0}" = 1 ]; then
-        echo "removed clock config $CLOCK_CONF"
+    if [ "$DRYRUN" = 1 ] && [ "${HURURACK_CTL_DRYRUN_WRITE:-0}" != 1 ]; then
+        echo "dry-run: would remove $CONF and $CLOCK_CONF"
+    else
+        had_clock=0; [ -f "$CLOCK_CONF" ] && had_clock=1
+        rm -f "$CONF" "$CLOCK_CONF"
+        echo "removed hururack config"
+        [ "$had_clock" = 1 ] && echo "removed clock config $CLOCK_CONF"
     fi
     restart_pw
     if [ "$(cur_input)" = system ]; then
@@ -796,7 +813,10 @@ status)
     fi
     echo "binary:   $([ -x "$BIN" ] && echo "$BIN" || echo MISSING)"
     echo "conf:     $([ -f "$CONF" ] && echo "$CONF" || echo '(none)')"
-    echo "clock:    rate=$rate_now quantum=$quantum_now ($( [ "$clock_live" = 1 ] && echo installed || echo 'auto (none installed)'))"
+    clock_state=auto
+    if [ "$clock_live" = 1 ]; then clock_state=installed
+    elif [ "$rate_now" != 0 ] || [ "$quantum_now" != 0 ]; then clock_state="stored, not installed"; fi
+    echo "clock:    rate=$rate_now quantum=$quantum_now ($clock_state)"
     echo "target:   $(cat "$STATE_DIR/target" 2>/dev/null || echo '(unset)')"
     echo "input:    $(cur_input)"
     echo "slots:    $([ -x "$BIN" ] && $BIN --list 2>/dev/null | tr '\n' ' ') "
