@@ -36,6 +36,14 @@ int hr_emit_conf_ex(FILE *out, const HrRack *r, const char *target,
  * at 48 kHz, 256 frames is ~5.3 ms instead of PipeWire's 1024-frame default. */
 int hr_latency_frames(void);
 
+/* The owned session clock config (90-hururack-clock.conf): forces the
+ * graph rate (default.clock.rate + a single-entry allowed-rates) and pins
+ * the graph quantum (quantum = min = max) when the rack's clock profile
+ * asks for it. Returns 0 when a config was written, 1 when the profile is
+ * fully auto and nothing was written — the caller then removes the owned
+ * file if one is lying around. */
+int hr_emit_clock_conf(FILE *out, const HrRack *r);
+
 #ifdef __cplusplus
 }
 #endif

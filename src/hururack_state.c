@@ -11,6 +11,34 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+int hr_clock_rate_valid(int rate)
+{
+    switch (rate) {
+    case 0: case 44100: case 48000: case 88200: case 96000: case 192000:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+int hr_clock_quantum_valid(int q)
+{
+    switch (q) {
+    case 0: case 128: case 256: case 512: case 1024: case 2048:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+int hr_rack_set_clock(HrRack *r, int rate, int quantum)
+{
+    if (!hr_clock_rate_valid(rate) || !hr_clock_quantum_valid(quantum)) return -1;
+    r->rate = rate;
+    r->quantum = quantum;
+    return 0;
+}
+
 int hr_rack_path(char *buf, size_t n)
 {
     const char *env = getenv("HURURACK_RACK");
@@ -63,7 +91,19 @@ int hr_rack_load(HrRack *r)
         *eq = 0;
         char *key = trim(s);
         char *val = trim(eq + 1);
-        if (!strcmp(key, "slot")) {
+        if (!strcmp(key, "rate") || !strcmp(key, "quantum")) {
+            /* Session clock profile (top-level, before/among slots). A
+             * hand-edited non-preset value is ignored, never clamped into
+             * a rate the graph did not ask for. */
+            char *end = NULL;
+            long v = strtol(val, &end, 10);
+            if (end != val && end && !*end) {
+                if (!strcmp(key, "rate") && hr_clock_rate_valid((int)v) && v == (long)(int)v)
+                    r->rate = (int)v;
+                else if (!strcmp(key, "quantum") && hr_clock_quantum_valid((int)v) && v == (long)(int)v)
+                    r->quantum = (int)v;
+            }
+        } else if (!strcmp(key, "slot")) {
             if (r->count >= HR_MAX_SLOTS) break;
             char label[HR_LABEL_LEN], plug[HR_PATH_LEN];
             char *sp = val;
@@ -140,6 +180,8 @@ int hr_rack_save(const HrRack *r)
     if (!f) return -1;
     fprintf(f, "# hururack - ordered audio chain (edited by hururack / hururack-ctl)\n");
     fprintf(f, "# slot = LABEL \"PLUGIN_SO\"  then one control = INDEX VALUE per port\n");
+    if (r->rate > 0) fprintf(f, "rate = %d\n", r->rate);
+    if (r->quantum > 0) fprintf(f, "quantum = %d\n", r->quantum);
     for (int i = 0; i < r->count; ++i) {
         const HrSlot *s = &r->slot[i];
         fprintf(f, "slot = %s \"%s\"\n", s->label, s->plugin);

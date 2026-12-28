@@ -21,6 +21,8 @@ typedef struct {
 
 typedef struct {
     int    count;
+    int    rate;      /* forced graph rate (Hz); 0 = PipeWire decides */
+    int    quantum;   /* pinned graph quantum (frames); 0 = PipeWire decides */
     HrSlot slot[HR_MAX_SLOTS];
 } HrRack;
 
@@ -34,7 +36,16 @@ void hr_rack_remove(HrRack *r, int index);
 int  hr_rack_move(HrRack *r, int index, int dir);       /* dir -1 up, +1 down */
 /* Set a control by control ordinal; returns 0 on success, -1 unknown index. */
 int  hr_rack_set(HrRack *r, int slot, int ctrl_index, float value);
-int  hr_rack_has_ctrl(const HrSlot *s, int ctrl_index); /* 1 if stored */
+int hr_rack_has_ctrl(const HrSlot *s, int ctrl_index); /* 1 if stored */
+
+/* Mission-critical clock profile: a graph-wide forced rate and a pinned
+ * graph quantum, persisted as top-level `rate =` / `quantum =` lines in
+ * rack.conf. 0 means "PipeWire decides" (auto) for each half. The preset
+ * lists are the whole contract — anything else is refused at the CLI and
+ * ignored in a hand-edited state file. */
+int hr_clock_rate_valid(int rate);     /* 0 or 44100/48000/88200/96000/192000 */
+int hr_clock_quantum_valid(int q);     /* 0 or 128/256/512/1024/2048 */
+int hr_rack_set_clock(HrRack *r, int rate, int quantum); /* -1 = invalid */
 
 #ifdef __cplusplus
 }

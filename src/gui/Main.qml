@@ -5,9 +5,9 @@ import QtQuick.Window
 
 ApplicationWindow {
     id: win
-    width: 940
+    width: 1080
     height: 700
-    minimumWidth: 760
+    minimumWidth: 900
     minimumHeight: 480
     visible: true
     title: "hururack — " + rack.slotCount + " slot" + (rack.slotCount === 1 ? "" : "s")
@@ -18,6 +18,15 @@ ApplicationWindow {
         const span = c.hi - c.lo
         return span >= 100 ? c.value.toFixed(0) : c.value.toFixed(2)
     }
+
+    // Clock profile presets (0 = auto). The ComboBoxes bind currentIndex to
+    // the model's values through a Binding object (the widget would otherwise
+    // kill a plain binding on its first activation, as with the device
+    // pickers below); activation maps back through these lists.
+    readonly property var clockRaws: [0, 44100, 48000, 88200, 96000, 192000]
+    readonly property var clockRateLabels: ["auto", "44100 Hz", "48000 Hz", "88200 Hz", "96000 Hz", "192000 Hz"]
+    readonly property var bufferRaws: [0, 128, 256, 512, 1024, 2048]
+    readonly property var bufferLabels: ["auto", "128 frames", "256 frames", "512 frames", "1024 frames", "2048 frames"]
 
     ColumnLayout {
         anchors.fill: parent
@@ -455,6 +464,102 @@ ApplicationWindow {
                             onClicked: rack.refreshDevices()
                         }
                     }
+                    Text {
+                        text: "rate"
+                        font.family: theme.fontFamily
+                        font.pixelSize: 11
+                        color: theme.muted
+                    }
+                    ComboBox {
+                        id: ratePicker
+                        objectName: "ratePicker"
+                        Layout.preferredWidth: 118
+                        model: win.clockRateLabels
+                        Binding {
+                            target: ratePicker
+                            property: "currentIndex"
+                            value: Math.max(0, win.clockRaws.indexOf(rack.clockRate))
+                            restoreMode: Binding.RestoreNone
+                        }
+                        onActivated: rack.setClockRate(win.clockRaws[currentIndex])
+                        font.family: theme.fontFamily
+                        font.pixelSize: 12
+                        background: Rectangle {
+                            color: theme.lighterBackground
+                            radius: 3
+                            border.color: theme.muted
+                        }
+                        contentItem: Text {
+                            leftPadding: 8
+                            verticalAlignment: Text.AlignVCenter
+                            text: ratePicker.displayText
+                            font.family: theme.fontFamily
+                            font.pixelSize: 12
+                            color: theme.brightForeground
+                            elide: Text.ElideRight
+                        }
+                        popup: Popup {
+                            y: ratePicker.height
+                            width: ratePicker.width
+                            padding: 1
+                            background: Rectangle { color: theme.darkBackground; border.color: theme.muted }
+                            contentItem: ListView {
+                                implicitHeight: Math.min(360, contentHeight)
+                                clip: true
+                                model: ratePicker.delegateModel
+                                currentIndex: ratePicker.highlightedIndex
+                                ScrollIndicator.vertical: ScrollIndicator {}
+                            }
+                        }
+                    }
+                    Text {
+                        text: "buffer"
+                        font.family: theme.fontFamily
+                        font.pixelSize: 11
+                        color: theme.muted
+                    }
+                    ComboBox {
+                        id: bufferPicker
+                        objectName: "bufferPicker"
+                        Layout.preferredWidth: 118
+                        model: win.bufferLabels
+                        Binding {
+                            target: bufferPicker
+                            property: "currentIndex"
+                            value: Math.max(0, win.bufferRaws.indexOf(rack.clockQuantum))
+                            restoreMode: Binding.RestoreNone
+                        }
+                        onActivated: rack.setClockQuantum(win.bufferRaws[currentIndex])
+                        font.family: theme.fontFamily
+                        font.pixelSize: 12
+                        background: Rectangle {
+                            color: theme.lighterBackground
+                            radius: 3
+                            border.color: theme.muted
+                        }
+                        contentItem: Text {
+                            leftPadding: 8
+                            verticalAlignment: Text.AlignVCenter
+                            text: bufferPicker.displayText
+                            font.family: theme.fontFamily
+                            font.pixelSize: 12
+                            color: theme.brightForeground
+                            elide: Text.ElideRight
+                        }
+                        popup: Popup {
+                            y: bufferPicker.height
+                            width: bufferPicker.width
+                            padding: 1
+                            background: Rectangle { color: theme.darkBackground; border.color: theme.muted }
+                            contentItem: ListView {
+                                implicitHeight: Math.min(360, contentHeight)
+                                clip: true
+                                model: bufferPicker.delegateModel
+                                currentIndex: bufferPicker.highlightedIndex
+                                ScrollIndicator.vertical: ScrollIndicator {}
+                            }
+                        }
+                    }
                     Item { Layout.fillWidth: true }
                 }
 
@@ -531,6 +636,7 @@ ApplicationWindow {
                             : (rack.inputRaw === "system"
                                 ? "● chain live (rack.sink)"
                                 : "● chain live — tapping " + rack.input))
+                        + (rack.clockLive ? " · clock locked" : "")
                     font.family: theme.fontFamily
                     font.pixelSize: 11
                     color: rack.chainOn ? (rack.bypassed ? theme.yellow : theme.green) : theme.muted

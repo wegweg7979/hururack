@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 # The rack CLI core builds with the Makefile; this project is the window:
 # a Qt6/QML app in src/gui over the same scan/state/emit C code.
-project(hururack-gui VERSION 0.1.0 LANGUAGES C CXX)
+project(hururack-gui VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)

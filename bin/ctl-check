@@ -65,6 +65,71 @@ expect 'inputs  = \[ "s0:Input L" "s0:Input R" \]' "$(cat "$conf")" "graph input
 expect 'outputs = \[ "s2:Output (Left)" "s2:Output (Right)" \]' "$(cat "$conf")" "graph output leaves slot 2 (generic port names)"
 expect 'media.class      = "Audio/Sink"' "$(cat "$conf")" "capture side is an Audio/Sink"
 
+# --- mission-critical clock profile: rate/buffer (dry-run writes for real here) ---
+clock_conf="$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/90-hururack-clock.conf"
+[ -f "$clock_conf" ] && bad "clock config present before any rate/buffer selection" || ok "no clock config while the profile is auto/auto"
+out=$("$ctl" rate 2>&1) || bad "rate (bare) failed: $out"
+expect 'rate=0 quantum=0' "$out" "rate with no argument reports the stored profile"
+# Changing the profile while live rewrites both configs and restarts — and
+# the restart is the proof it was live. (This section runs with the chain
+# already on from the `on writes a 3-node chain` block above.)
+out=$("$ctl" rate 48000 2>&1) || bad "rate 48000 failed: $out"
+expect 'rate=48000' "$out" "rate 48000 stores the profile"
+expect 'restarting PipeWire' "$out" "rate while the chain is live restarts to apply"
+out=$("$ctl" buffer 256 2>&1) || bad "buffer 256 failed: $out"
+expect 'quantum=256' "$out" "buffer 256 stores its half without touching the rate"
+out=$("$ctl" rate 2>&1) || bad "rate readback failed: $out"
+expect 'rate=48000 quantum=256' "$out" "rate/buffer readback shows both halves"
+if "$ctl" rate banana >/dev/null 2>&1; then bad "rate banana was accepted"; else ok "rate rejects a non-preset value"; fi
+if "$ctl" buffer 999 >/dev/null 2>&1; then bad "buffer 999 was accepted"; else ok "buffer rejects a non-preset value"; fi
+out=$("$ctl" rate 2>&1) || bad "rate readback after rejects failed: $out"
+expect 'rate=48000 quantum=256' "$out" "rejected rate/buffer selections left the profile intact"
+# The chain is live throughout this section (turned on above), so the clock
+# config is already installed beside the chain config with both halves.
+[ -f "$clock_conf" ] && ok "rate/buffer while live installs the owned clock config" || bad "clock config missing after rate/buffer while live"
+expect 'default.clock.rate.*48000' "$(cat "$clock_conf")" "clock config forces the graph rate"
+expect 'default.clock.allowed-rates.*\[ 48000 \]' "$(cat "$clock_conf")" "clock config restricts allowed rates to the forced rate"
+expect 'default.clock.quantum.*256' "$(cat "$clock_conf")" "clock config pins the graph quantum"
+expect 'default.clock.min-quantum.*256' "$(cat "$clock_conf")" "clock config pins min-quantum (no negotiation)"
+expect 'default.clock.max-quantum.*256' "$(cat "$clock_conf")" "clock config pins max-quantum (no negotiation)"
+expect 'node.latency.*256/48000' "$(cat "$conf")" "chain config carries the matching node.latency request"
+expect 'node.lock-quantum.*true' "$(cat "$conf")" "chain config locks the quantum on its nodes"
+expect 'priority.session.*2000' "$(cat "$conf")" "chain config carries high session priority"
+out=$("$ctl" status --porcelain 2>&1) || bad "porcelain failed: $out"
+expect 'rate=48000' "$out" "porcelain reports rate="
+expect 'quantum=256' "$out" "porcelain reports quantum="
+expect 'clock_live=1' "$out" "porcelain reports clock_live=1"
+out=$("$ctl" status 2>&1) || bad "status failed: $out"
+expect 'clock:.*48000.*256' "$out" "status shows the clock profile"
+# changing the profile while live rewrites both configs and restarts
+out=$("$ctl" buffer 512 2>&1) || bad "buffer 512 while live failed: $out"
+expect 'restarting PipeWire' "$out" "buffer while the chain is live restarts to apply"
+expect 'default.clock.quantum.*512' "$(cat "$clock_conf")" "buffer 512 rewrites the pinned quantum"
+expect 'node.latency.*512/48000' "$(cat "$conf")" "buffer 512 sizes the chain node.latency to match"
+out=$("$ctl" rate auto 2>&1) || bad "rate auto failed: $out"
+echo "$(cat "$clock_conf")" | grep -q 'default.clock.rate' && bad "rate auto left the rate in the clock config" || ok "rate auto drops the rate from the clock config"
+expect 'default.clock.quantum.*512' "$(cat "$clock_conf")" "rate auto keeps the pinned quantum"
+out=$("$ctl" buffer auto 2>&1) || bad "buffer auto failed: $out"
+[ -f "$clock_conf" ] && bad "auto/auto left the clock config installed" || ok "auto/auto removes the owned clock config"
+out=$("$ctl" off 2>&1) || bad "off after auto failed: $out"
+[ -f "$conf" ] && bad "off left the chain config behind" || ok "off removes the chain config (auto/auto case)"
+
+# --- off removes the owned clock config too ---
+out=$("$ctl" rate 48000 2>&1) || bad "rate 48000 (off-case) failed: $out"
+expect 'stored; enable the chain with' "$out" "rate while the chain is off only stores (off-case)"
+"$ctl" on >/dev/null 2>&1 || bad "on (off-case) failed"
+[ -f "$clock_conf" ] && ok "clock config installed for the off-case" || bad "clock config missing before off"
+out=$("$ctl" off 2>&1) || bad "off with a clock config failed: $out"
+[ -f "$clock_conf" ] && bad "off left the clock config behind" || ok "off removes the owned clock config"
+expect 'removed clock config' "$out" "off reports the clock config removal"
+out=$("$ctl" rate auto 2>&1) || bad "rate auto cleanup failed: $out"
+out=$("$ctl" status --porcelain 2>&1) || bad "porcelain after off failed: $out"
+expect 'clock_live=0' "$out" "porcelain reports clock_live=0 after off"
+expect 'rate=0' "$out" "porcelain reports rate=0 after off"
+# The describe/set/move/remove sections below all expect a live chain:
+# turn it back on (profile auto/auto now, no clock config) before continuing.
+"$ctl" on >/dev/null 2>&1 || bad "on (live-chain restore) failed"
+
 # --- describe / set while live rewrites and restarts ---
 desc=$("$HOME/.local/bin/hururack" --describe 2 2>&1) || bad "hururack --describe 2 failed: $desc"
 expect 'Gain' "$desc" "describe shows a generic plugin's control and name"

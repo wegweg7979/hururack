@@ -10,6 +10,8 @@
 #   hururack-ctl bypass              # true bypass: route around rack.sink (no restart)
 #   hururack-ctl use | unuse         # route through / around the rack (no restart)
 #   hururack-ctl latency FRAMES|auto # pin/release the graph quantum live
+#   hururack-ctl rate [44100|48000|88200|96000|192000|auto]
+#   hururack-ctl buffer [128|256|512|1024|2048|auto]  # graph quantum (persistent)
 #   hururack-ctl retarget [--target NAME]
 #   hururack-ctl reload              # rewrite config + restart (after state edits)
 #   hururack-ctl status
@@ -45,6 +47,9 @@ set -uo pipefail
 CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/pipewire/pipewire.conf.d"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/hururack"
 CONF="$CONF_DIR/90-hururack-sink.conf"
+# Owned session clock profile (forced rate + pinned quantum). Written and
+# removed only by this ctl; never a user pipewire.conf edit.
+CLOCK_CONF="$CONF_DIR/90-hururack-clock.conf"
 DRYRUN="${HURURACK_CTL_DRYRUN:-0}"
 
 # The hururack binary is expected next to this script (make install puts
@@ -74,6 +79,8 @@ filter graph is the rack slots in order: s0 -> s1 -> ...).
   hururack-ctl bypass              # true bypass: streams go straight to hardware (no restart)
   hururack-ctl use | unuse         # route through / around the rack (no restart)
   hururack-ctl latency FRAMES|auto # pin the graph quantum live, or release it with auto
+  hururack-ctl rate [44100|48000|88200|96000|192000|auto]   # forced graph sample rate (persistent)
+  hururack-ctl buffer [128|256|512|1024|2048|auto]         # pinned graph quantum in frames (persistent)
   hururack-ctl retarget [--target NAME]
   hururack-ctl reload              # rewrite config + restart (after state edits)
   hururack-ctl status [--porcelain]
@@ -95,6 +102,16 @@ source-input mode it mutes the processed output instead), latency pins
 clock.force-quantum in the settings metadata for this session. Input and
 output selection rewrite the emitted config (capture target.object /
 playback node.target) and restart PipeWire to apply, like retarget.
+
+rate/buffer are the persistent half (mission-critical profile): they store a
+forced graph rate and a pinned quantum in rack.conf and emit
+90-hururack-clock.conf beside the chain config, applied at the next
+PipeWire restart like every other config change. Choosing 48000 forces every
+connected device to resample to it; buffer 256 pins the graph at 256 frames
+with no negotiation. rate auto / buffer auto releases its half; when both
+are auto the clock config is removed. The live `latency` pin above still
+exists for boxes with pw-metadata (pipewire-utils); it is session-only and
+never recorded.
 
 Input "system" is the virtual rack.sink (all system audio). Any other input
 name is a Pulse source node.name (see 'sources'): a mic/line-in feeds the
@@ -184,6 +201,36 @@ other_chains() {
         out="$out $base"
     done
     printf '%s' "${out# }"
+}
+
+# The stored clock profile ("rate=48000 quantum=256", either may be 0/auto)
+# from the rack CLI. Empty when the binary cannot read it (e.g. a test stub).
+clock_profile() {
+    [ -x "$BIN" ] || return 0
+    "$BIN" --clock-profile 2>/dev/null || true
+}
+
+# Store one half of the clock profile ("rate"/"buffer") and re-emit the
+# owned clock config; restart only when the chain is installed, matching
+# the output/input pickers (record-only while the chain is off). $1 is the
+# stored value: a preset number, or 0 for auto.
+set_clock_half() {
+    local half="$1" val="$2" prof rate quantum
+    need "$BIN"
+    prof=$(clock_profile)
+    rate=$(printf '%s' "$prof" | sed -n 's/.*rate=\([0-9][0-9]*\).*/\1/p'); [ -n "$rate" ] || rate=0
+    quantum=$(printf '%s' "$prof" | sed -n 's/.*quantum=\([0-9][0-9]*\).*/\1/p'); [ -n "$quantum" ] || quantum=0
+    if [ "$half" = rate ]; then rate="$val"; else quantum="$val"; fi
+    out=$("$BIN" --set-clock "$rate" "$quantum" 2>&1) || die "$out"
+    echo "$out"
+    if [ -f "$CONF" ]; then
+        if [ -f "$CLOCK_CONF" ] || [ "$rate" != 0 ] || [ "$quantum" != 0 ]; then
+            write_clock_conf
+        fi
+        apply_live
+    else
+        echo "stored; enable the chain with: hururack-ctl on (the clock config installs then)"
+    fi
 }
 
 # Current rack input: "system" (the rack.sink virtual sink, the default) or
@@ -288,6 +335,34 @@ write_conf() {
     echo "$target" > "$STATE_DIR/target"
     printf '%s\n' "$input" > "$STATE_DIR/input"
     echo "wrote $CONF"
+}
+
+# The persistent clock profile (rate / quantum in rack.conf) rides in an
+# owned 90-hururack-clock.conf beside the chain config. Exit 1 from
+# --emit-clock-conf means "auto/auto": nothing must be written, and a stale
+# owned file from an earlier profile is removed instead. The profile also
+# drives the chain's node.latency request (HURURACK_LATENCY): a pinned
+# buffer sizes the request to match, so the two never disagree about which
+# quantum the graph runs at.
+write_clock_conf() {
+    if [ "$DRYRUN" = 1 ] && [ "${HURURACK_CTL_DRYRUN_WRITE:-0}" != 1 ]; then
+        echo "dry-run: would write/remove $CLOCK_CONF from the rack clock profile"
+        return 0
+    fi
+    mkdir -p "$CONF_DIR" || die "cannot create $CONF_DIR"
+    local tmp="$CLOCK_CONF.tmp.$$" q
+    if q=$("$BIN" --clock-profile 2>/dev/null) && [ -n "$q" ]; then :; fi
+    if "$BIN" --emit-clock-conf > "$tmp" 2>/dev/null; then
+        local lat
+        lat=$(printf '%s' "$q" | sed -n 's/.*quantum=\([0-9][0-9]*\).*/\1/p')
+        [ -n "$lat" ] && [ "$lat" != 0 ] && export HURURACK_LATENCY="$lat"
+        mv "$tmp" "$CLOCK_CONF" || { rm -f "$tmp"; die "could not install $CLOCK_CONF"; }
+        echo "wrote $CLOCK_CONF"
+    else
+        rm -f "$tmp"
+        rm -f "$CLOCK_CONF"
+        echo "clock profile is auto/auto; removed $CLOCK_CONF"
+    fi
 }
 
 # PulseAudio sink index for pactl move-sink-input.
@@ -477,6 +552,9 @@ apply_live() {
     local input="${1:-$(cur_input)}" target
     target=$(cat "$STATE_DIR/target" 2>/dev/null || hw_sink_name)
     [ -n "$target" ] || die "no hardware sink recorded for the chain (run: hururack-ctl output NAME)"
+    if [ -f "$CLOCK_CONF" ] || [ -n "$("$BIN" --clock-profile 2>/dev/null)" ]; then
+        write_clock_conf
+    fi
     write_conf "$target" "$input"
     restart_pw
     route_after_apply "$input"
@@ -540,6 +618,7 @@ on)
     input="$input_opt"
     [ -n "$input" ] || input=$(cur_input)
     [ "$input" = system ] || validate_device sources "$input"
+    write_clock_conf
     write_conf "$target" "$input"
     if [ "$norestart" = 1 ]; then
         echo "config installed; it takes effect when PipeWire next starts"
@@ -559,12 +638,15 @@ on)
     fi
     ;;
 off)
-    if [ ! -f "$CONF" ]; then
+    if [ ! -f "$CONF" ] && [ ! -f "$CLOCK_CONF" ]; then
         echo "chain is not installed; nothing to remove"
         exit 0
     fi
-    rm -f "$CONF"
+    rm -f "$CONF" "$CLOCK_CONF"
     echo "removed hururack config"
+    if [ "$DRYRUN" != 1 ] || [ "${HURURACK_CTL_DRYRUN_WRITE:-0}" = 1 ]; then
+        echo "removed clock config $CLOCK_CONF"
+    fi
     restart_pw
     if [ "$(cur_input)" = system ]; then
         restore_default
@@ -586,6 +668,30 @@ bypass)
     ;;
 latency)
     latency_cmd "${args[0]:-}"
+    ;;
+rate)
+    v="${args[0]:-}"
+    if [ -z "$v" ]; then
+        clock_profile
+    else
+        case "$v" in
+            auto|off|default) set_clock_half rate 0 ;;
+            44100|48000|88200|96000|192000) set_clock_half rate "$v" ;;
+            *) die "usage: hururack-ctl rate [44100|48000|88200|96000|192000|auto]" ;;
+        esac
+    fi
+    ;;
+buffer)
+    v="${args[0]:-}"
+    if [ -z "$v" ]; then
+        clock_profile
+    else
+        case "$v" in
+            auto|off|default) set_clock_half buffer 0 ;;
+            128|256|512|1024|2048) set_clock_half buffer "$v" ;;
+            *) die "usage: hururack-ctl buffer [128|256|512|1024|2048|auto]" ;;
+        esac
+    fi
     ;;
 use)
     if [ "$(cur_input)" != system ]; then
@@ -659,6 +765,7 @@ output|retarget)
     elif [ "$t" = "$(cat "$STATE_DIR/target" 2>/dev/null)" ]; then
         echo "output already $t (no restart)"
     else
+        write_clock_conf
         write_conf "$t" "$(cur_input)"
         restart_pw
         route_after_apply "$(cur_input)"
@@ -667,6 +774,10 @@ output|retarget)
     ;;
 status)
     byp=$(is_bypassed)
+    prof=$(clock_profile)
+    rate_now=$(printf '%s' "$prof" | sed -n 's/.*rate=\([0-9][0-9]*\).*/\1/p'); [ -n "$rate_now" ] || rate_now=0
+    quantum_now=$(printf '%s' "$prof" | sed -n 's/.*quantum=\([0-9][0-9]*\).*/\1/p'); [ -n "$quantum_now" ] || quantum_now=0
+    clock_live=0; [ -f "$CLOCK_CONF" ] && clock_live=1
     if [ "$porcelain" = 1 ]; then
         # Stable machine-readable form for the GUI; the human format
         # below is free to change, this one is a contract.
@@ -677,11 +788,15 @@ status)
         echo "bypassed=$byp"
         echo "input=$(cur_input)"
         echo "others=$(other_chains)"
+        echo "rate=$rate_now"
+        echo "quantum=$quantum_now"
+        echo "clock_live=$clock_live"
         echo "slots=$([ -x "$BIN" ] && $BIN --list 2>/dev/null | awk '$1 ~ /^[0-9]+$/ {n++} END {print n+0}')"
         exit 0
     fi
     echo "binary:   $([ -x "$BIN" ] && echo "$BIN" || echo MISSING)"
     echo "conf:     $([ -f "$CONF" ] && echo "$CONF" || echo '(none)')"
+    echo "clock:    rate=$rate_now quantum=$quantum_now ($( [ "$clock_live" = 1 ] && echo installed || echo 'auto (none installed)'))"
     echo "target:   $(cat "$STATE_DIR/target" 2>/dev/null || echo '(unset)')"
     echo "input:    $(cur_input)"
     echo "slots:    $([ -x "$BIN" ] && $BIN --list 2>/dev/null | tr '\n' ' ') "

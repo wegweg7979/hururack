@@ -19,7 +19,7 @@
 #include <string.h>
 #include <strings.h>
 
-#define HURURACK_VERSION "0.1.0" /* keep in sync with CMakeLists.txt */
+#define HURURACK_VERSION "0.2.0" /* keep in sync with CMakeLists.txt */
 
 #include "hururack_emit.h"
 #include "hururack_scan.h"
@@ -42,6 +42,9 @@ static void usage(FILE *out)
         "  remove N                      remove slot N\n"
         "  move N up|down                reorder slot N\n"
         "  set N CTRL VALUE [CTRL VALUE ...]  set control(s) (index or name) on slot N\n"
+        "  --clock-profile                 print rate=<Hz|0> quantum=<frames|0> (0 = auto)\n"
+        "  --set-clock RATE QUANTUM        store the clock profile (0 = auto; see hururack-ctl rate|buffer)\n"
+        "  --emit-clock-conf              print the owned 90-hururack-clock.conf (exit 1 = auto/auto)\n"
         "  --version                     print the version\n"
         "State file: $HURURACK_RACK or $XDG_CONFIG_HOME/hururack/rack.conf\n"
         "Latency: $HURURACK_LATENCY=FRAMES (node.latency request, default 256, "
@@ -309,6 +312,38 @@ int main(int argc, char **argv)
         return 1;
     }
     if (!strcmp(cmd, "init")) return cmd_init(&r);
+    if (!strcmp(cmd, "--clock-profile")) {
+        printf("rate=%d quantum=%d\n", r.rate, r.quantum);
+        return 0;
+    }
+    if (!strcmp(cmd, "--set-clock")) {
+        if (argc < 4) { usage(stderr); return 2; }
+        char *e1 = NULL, *e2 = NULL;
+        long rate = strtol(argv[2], &e1, 10);
+        long quantum = strtol(argv[3], &e2, 10);
+        if (!e1 || *e1 || !e2 || *e2 || !hr_clock_rate_valid((int)rate) ||
+            rate != (long)(int)rate || !hr_clock_quantum_valid((int)quantum) ||
+            quantum != (long)(int)quantum) {
+            fprintf(stderr,
+                    "hururack: --set-clock RATE QUANTUM needs presets "
+                    "(rate 0|44100|48000|88200|96000|192000, quantum 0|128|256|512|1024|2048)\n");
+            return 2;
+        }
+        if (hr_rack_set_clock(&r, (int)rate, (int)quantum) != 0) {
+            fprintf(stderr, "hururack: invalid clock profile\n");
+            return 2;
+        }
+        if (hr_rack_save(&r) != 0) {
+            fprintf(stderr, "hururack: could not save rack state\n");
+            return 1;
+        }
+        printf("rate=%d quantum=%d\n", r.rate, r.quantum);
+        return 0;
+    }
+    if (!strcmp(cmd, "--emit-clock-conf")) {
+        if (hr_emit_clock_conf(stdout, &r) != 0) return 1; /* auto/auto: nothing to write */
+        return 0;
+    }
     if (!strcmp(cmd, "--describe")) {
         int n;
         if (argc < 3 || parse_slot_arg(argv[2], &n) != 0) {

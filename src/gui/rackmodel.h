@@ -32,6 +32,9 @@ class RackModel : public QObject
     Q_PROPERTY(int inputIndex READ inputIndex NOTIFY devicesChanged)
     Q_PROPERTY(int outputIndex READ outputIndex NOTIFY devicesChanged)
     Q_PROPERTY(bool dirty READ dirty NOTIFY dirtyChanged)
+    Q_PROPERTY(int clockRate READ clockRate NOTIFY clockChanged)
+    Q_PROPERTY(int clockQuantum READ clockQuantum NOTIFY clockChanged)
+    Q_PROPERTY(bool clockLive READ clockLive NOTIFY clockChanged)
     Q_PROPERTY(QString status READ status WRITE setStatus NOTIFY statusChanged)
 
 public:
@@ -65,6 +68,9 @@ public:
     int inputIndex() const { return qMax(0, m_inputRaws.indexOf(m_inputRaw)); }
     int outputIndex() const { return qMax(0, m_outputRaws.indexOf(m_outputRaw)); }
     bool dirty() const { return m_dirty; }
+    int clockRate() const { return m_clockRate; }
+    int clockQuantum() const { return m_clockQuantum; }
+    bool clockLive() const { return m_clockLive; }
     QString status() const { return m_status; }
     void setStatus(const QString &s);
 
@@ -77,6 +83,11 @@ public:
     Q_INVOKABLE void toggleBypass();
     Q_INVOKABLE void setInputIndex(int index);
     Q_INVOKABLE void setOutputIndex(int index);
+    // Persistent clock profile (hururack-ctl rate|buffer). Values are the
+    // preset lists in hururack_state.h; 0 = auto. Selection runs the ctl,
+    // which stores the profile and restarts only when the chain is live.
+    Q_INVOKABLE void setClockRate(int rate);
+    Q_INVOKABLE void setClockQuantum(int quantum);
     Q_INVOKABLE void refreshDevices();
     Q_INVOKABLE void openEditor(int slot);
     Q_INVOKABLE void reloadState();
@@ -90,6 +101,7 @@ signals:
     void availableChanged();
     void chainChanged();
     void devicesChanged();
+    void clockChanged();
     void dirtyChanged();
     void statusChanged();
 
@@ -134,6 +146,13 @@ private:
     QString m_inputRaw = QStringLiteral("system");
     QString m_outputRaw;
     QProcess *m_devProc = nullptr;
+
+    // Persistent clock profile (rate Hz / quantum frames; 0 = auto). The
+    // window reads it from rack.conf itself (hr_rack_load) and from the
+    // ctl's status --porcelain (rate=/quantum=/clock_live=) on each poll.
+    int m_clockRate = 0;
+    int m_clockQuantum = 0;
+    bool m_clockLive = false;
 
     // Control edits save throttled (first edit immediate, then at most
     // every 200 ms with a trailing flush), not once per slider pixel.

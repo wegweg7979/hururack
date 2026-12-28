@@ -86,8 +86,11 @@ void RackModel::reloadState()
     m_descCache.clear();
     if (!m_demo && hr_rack_load(&m_rack) != 0)
         setStatus(QStringLiteral("cannot read the rack state file — check its permissions"));
+    m_clockRate = m_rack.rate;
+    m_clockQuantum = m_rack.quantum;
     buildMaps();
     emit slotsChanged();
+    emit clockChanged();
 }
 
 QVariantMap RackModel::slotMap(int i) const
@@ -345,6 +348,32 @@ void RackModel::setOutputIndex(int index)
            false, QStringList{raw});
 }
 
+void RackModel::setClockRate(int rate)
+{
+    if (m_chainBusy) return;
+    if (!hr_clock_rate_valid(rate) || rate == m_clockRate) return;
+    m_clockRate = rate;
+    emit clockChanged();
+    runCtl(QStringLiteral("rate"),
+           m_chainOn
+               ? QStringLiteral("setting graph rate — PipeWire restarts, audio drops ~2 s…")
+               : QStringLiteral("storing graph rate (chain off)…"),
+           false, QStringList{rate == 0 ? QStringLiteral("auto") : QString::number(rate)});
+}
+
+void RackModel::setClockQuantum(int quantum)
+{
+    if (m_chainBusy) return;
+    if (!hr_clock_quantum_valid(quantum) || quantum == m_clockQuantum) return;
+    m_clockQuantum = quantum;
+    emit clockChanged();
+    runCtl(QStringLiteral("buffer"),
+           m_chainOn
+               ? QStringLiteral("pinning buffer — PipeWire restarts, audio drops ~2 s…")
+               : QStringLiteral("storing buffer (chain off)…"),
+           false, QStringList{quantum == 0 ? QStringLiteral("auto") : QString::number(quantum)});
+}
+
 void RackModel::refreshDevices()
 {
     if (m_devProc) return;
@@ -524,6 +553,9 @@ void RackModel::refreshChain()
         bool byp = false;
         QString inp;
         QString tgt;
+        int rate = -1;
+        int quantum = -1;
+        bool clockLive = false;
         const QString out = QString::fromLocal8Bit(p->readAllStandardOutput());
         for (const QString &line : out.split(QLatin1Char('\n'))) {
             if (line.startsWith(QLatin1String("chain_on=1")))
@@ -534,11 +566,22 @@ void RackModel::refreshChain()
                 inp = line.mid(6).trimmed();
             if (line.startsWith(QLatin1String("target=")))
                 tgt = line.mid(7).trimmed();
+            if (line.startsWith(QLatin1String("rate=")))
+                rate = line.mid(5).trimmed().toInt();
+            if (line.startsWith(QLatin1String("quantum=")))
+                quantum = line.mid(8).trimmed().toInt();
+            if (line.startsWith(QLatin1String("clock_live=1")))
+                clockLive = true;
         }
         if (m_ctlProc != p) { p->deleteLater(); return; }
         m_ctlProc = nullptr;
         if (m_chainOn != on) { m_chainOn = on; emit chainChanged(); }
         if (m_bypassed != byp) { m_bypassed = byp; emit chainChanged(); }
+        bool clockDirty = false;
+        if (rate >= 0 && m_clockRate != rate) { m_clockRate = rate; clockDirty = true; }
+        if (quantum >= 0 && m_clockQuantum != quantum) { m_clockQuantum = quantum; clockDirty = true; }
+        if (m_clockLive != clockLive) { m_clockLive = clockLive; clockDirty = true; }
+        if (clockDirty) emit clockChanged();
         bool devChanged = false;
         if (!inp.isEmpty() && m_inputRaw != inp) { m_inputRaw = inp; devChanged = true; }
         if (m_outputRaw != tgt) { m_outputRaw = tgt; devChanged = true; }
@@ -555,6 +598,9 @@ void RackModel::demoSeed()
     m_demo = true;
     m_descCache.clear();
     memset(&m_rack, 0, sizeof(m_rack));
+    m_clockRate = 48000;
+    m_clockQuantum = 256;
+    m_clockLive = true;
     HrCatalog cat;
     char err[256] = "";
     hr_scan_catalog(&cat, err, sizeof(err));
@@ -565,6 +611,7 @@ void RackModel::demoSeed()
     }
     buildMaps();
     emit slotsChanged();
+    emit clockChanged();
     m_chainOn = true;
     emit chainChanged();
     seedDemoDevices();

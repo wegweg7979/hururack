@@ -61,6 +61,32 @@ int hr_latency_frames(void)
     return 256;
 }
 
+/* The owned clock config carries the mission-critical session settings:
+ * a forced graph rate (every connected device resamples to it) and a
+ * pinned quantum (quantum = min = max). Both go in ONE file the rack owns
+ * and removes on `off`, so no user pipewire.conf is ever edited and an
+ * auto/auto profile leaves no trace at all. */
+int hr_emit_clock_conf(FILE *out, const HrRack *r)
+{
+    if (!r || (r->rate <= 0 && r->quantum <= 0)) return 1;
+    fputs("# hururack - session audio clock profile (mission-critical)\n", out);
+    fputs("# owned by hururack: removed when the rack is disabled/auto. Do not\n", out);
+    fputs("# edit by hand - use `hururack-ctl rate|buffer` (values live in\n", out);
+    fputs("# ~/.config/hururack/rack.conf).\n", out);
+    fputs("context.properties = {\n", out);
+    if (r->rate > 0) {
+        fprintf(out, "    default.clock.rate          = %d\n", r->rate);
+        fprintf(out, "    default.clock.allowed-rates = [ %d ]\n", r->rate);
+    }
+    if (r->quantum > 0) {
+        fprintf(out, "    default.clock.quantum       = %d\n", r->quantum);
+        fprintf(out, "    default.clock.min-quantum   = %d\n", r->quantum);
+        fprintf(out, "    default.clock.max-quantum   = %d\n", r->quantum);
+    }
+    fputs("}\n", out);
+    return 0;
+}
+
 /* Ordinary LADSPA labels stay bare (as existing configs/tests expect);
  * anything else is emitted as a quoted, escaped string. */
 static void fprint_label(FILE *out, const char *s)
@@ -220,7 +246,11 @@ int hr_emit_conf_ex(FILE *out, const HrRack *r, const char *target,
         fprintf(out, "                node.description = \"hururack\"\n");
         fprintf(out, "                audio.channels   = 2\n");
         fprintf(out, "                audio.position   = [ FL FR ]\n");
-        if (lat > 0) fprintf(out, "                node.latency     = \"%d/%d\"\n", lat, fs);
+        if (lat > 0) {
+            fprintf(out, "                node.latency     = \"%d/%d\"\n", lat, fs);
+            fprintf(out, "                node.lock-quantum = true\n");
+            fprintf(out, "                priority.session = 2000\n");
+        }
         if (!has_generator) fprintf(out, "                node.passive     = true\n");
         if (monitor_tap) fprintf(out, "                stream.capture.sink = true\n");
         fputs("                target.object    = \"", out);
@@ -235,13 +265,21 @@ int hr_emit_conf_ex(FILE *out, const HrRack *r, const char *target,
         fprintf(out, "                media.class      = \"Audio/Sink\"\n");
         fprintf(out, "                audio.channels   = 2\n");
         fprintf(out, "                audio.position   = [ FL FR ]\n");
-        if (lat > 0) fprintf(out, "                node.latency     = \"%d/%d\"\n", lat, fs);
+        if (lat > 0) {
+            fprintf(out, "                node.latency     = \"%d/%d\"\n", lat, fs);
+            fprintf(out, "                node.lock-quantum = true\n");
+            fprintf(out, "                priority.session = 2000\n");
+        }
         if (!has_generator) fprintf(out, "                node.passive     = true\n");
     }
     fprintf(out, "            }\n");
     fprintf(out, "            playback.props = {\n");
     fprintf(out, "                node.name    = \"rack.playback\"\n");
     if (lat > 0) fprintf(out, "                node.latency = \"%d/%d\"\n", lat, fs);
+    if (lat > 0) {
+        fprintf(out, "                node.lock-quantum = true\n");
+        fprintf(out, "                priority.session = 2000\n");
+    }
     if (!has_generator) fprintf(out, "                node.passive = true\n");
     if (target && *target) {
         fputs("                node.target  = \"", out);

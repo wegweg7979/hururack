@@ -21,6 +21,7 @@ private slots:
     void editMoveRemove();
     void demoDoesNotWriteState();
     void chainToggleDryRun();
+    void clockProfile();
 
 private:
     QTemporaryDir *m_tmp = nullptr;
@@ -173,6 +174,7 @@ void GuiTests::chainToggleDryRun()
             "  bypass) mkdir -p \"$(dirname \"$conf\")\"; touch \"$(dirname \"$conf\")/bypassed.marker\"; echo \"bypassed: all streams go straight to hardware\" ;;\n"
             "  use) rm -f \"$(dirname \"$conf\")/bypassed.marker\"; echo \"default sink -> rack\" ;;\n"
             "  reload) echo \"rewrote chain\" ;;\n"
+            "  rate|buffer) echo \"$1=$2\" ;;\n"
             "esac\n");
     s.close();
     s.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
@@ -225,6 +227,30 @@ void GuiTests::chainToggleDryRun()
     QVERIFY(rack.status().contains(QStringLiteral("removed hururack config")));
 
     qputenv("PATH", oldPath);
+}
+
+void GuiTests::clockProfile()
+{
+    // The window reads the stored profile on load (rack.conf itself) and
+    // the pickers drive hururack-ctl rate|buffer; the 3 s status poll
+    // would correct a stale value, but the optimistic set must be exact.
+    QFile f(qgetenv("HURURACK_RACK"));
+    QVERIFY(QDir().mkpath(QFileInfo(f).absolutePath()));
+    QVERIFY(f.open(QIODevice::WriteOnly));
+    f.write("# hururack - ordered audio chain\n"
+            "rate = 48000\n"
+            "quantum = 256\n");
+    f.close();
+
+    RackModel rack;
+    QCOMPARE(rack.clockRate(), 48000);
+    QCOMPARE(rack.clockQuantum(), 256);
+
+    // Rejected at the model: non-presets never reach the ctl.
+    rack.setClockRate(12345);
+    QCOMPARE(rack.clockRate(), 48000);
+    rack.setClockQuantum(999);
+    QCOMPARE(rack.clockQuantum(), 256);
 }
 
 QTEST_MAIN(GuiTests)

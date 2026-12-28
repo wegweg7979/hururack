@@ -18,6 +18,35 @@ static void check(int cond, const char *what)
     if (!cond) fails++;
 }
 
+/* Falsifiable clock-profile expectations. Both halves default to auto/0;
+ * the preset lists are the whole contract. */
+static void check_clock_profile(void)
+{
+    HrRack r;
+    memset(&r, 0, sizeof(r));
+    check(hr_clock_rate_valid(0) && hr_clock_rate_valid(44100) &&
+          hr_clock_rate_valid(48000) && hr_clock_rate_valid(88200) &&
+          hr_clock_rate_valid(96000) && hr_clock_rate_valid(192000) &&
+          !hr_clock_rate_valid(22050) && !hr_clock_rate_valid(12345) &&
+          !hr_clock_rate_valid(-48000),
+          "clock rates: 0(auto)/44100/48000/88200/96000/192000 only");
+    check(hr_clock_quantum_valid(0) && hr_clock_quantum_valid(128) &&
+          hr_clock_quantum_valid(256) && hr_clock_quantum_valid(512) &&
+          hr_clock_quantum_valid(1024) && hr_clock_quantum_valid(2048) &&
+          !hr_clock_quantum_valid(100) && !hr_clock_quantum_valid(8192) &&
+          !hr_clock_quantum_valid(-256),
+          "clock quanta: 0(auto)/128/256/512/1024/2048 only");
+    check(hr_rack_set_clock(&r, 48000, 256) == 0 && r.rate == 48000 && r.quantum == 256,
+          "hr_rack_set_clock stores a valid profile");
+    check(hr_rack_set_clock(&r, 48000, 999) != 0 && r.rate == 48000 && r.quantum == 256,
+          "hr_rack_set_clock refuses an invalid quantum and keeps the old profile");
+    check(hr_rack_set_clock(&r, 12345, 256) != 0 &&
+          hr_rack_set_clock(&r, 48000, -1) != 0,
+          "hr_rack_set_clock refuses an invalid rate / negative quantum");
+    check(hr_rack_set_clock(&r, 0, 0) == 0 && r.rate == 0 && r.quantum == 0,
+          "hr_rack_set_clock stores auto/auto");
+}
+
 static long slurp(FILE *f, char *buf, size_t n)
 {
     fflush(f);
@@ -37,6 +66,7 @@ static void reset_file(FILE *f)
 
 int main(void)
 {
+    check_clock_profile();
     HrCatalog cat;
     char err[256] = "";
     check(hr_scan_catalog(&cat, err, sizeof(err)) == 0 && cat.count > 0,
@@ -134,6 +164,38 @@ int main(void)
     check(hr_rack_load(&hx) == 0 && hx.count == 1, "state reloads after permissions restored");
     check(hr_rack_set(&hx, 0, 0, NAN) != 0, "hr_rack_set refuses NaN");
     check(hr_rack_save(&hx) == 0, "save after hand-edited load");
+
+    /* clock profile persists as top-level rate=/quantum= lines */
+    check(hr_rack_set_clock(&hx, 48000, 256) == 0, "set the clock profile on the loaded rack");
+    check(hr_rack_save(&hx) == 0, "save with a clock profile");
+    {
+        FILE *cf = fopen(path, "r");
+        char cbuf[4096] = "";
+        if (cf) { size_t n = fread(cbuf, 1, sizeof(cbuf) - 1, cf); cbuf[n] = 0; fclose(cf); }
+        check(strstr(cbuf, "rate = 48000") != NULL && strstr(cbuf, "quantum = 256") != NULL,
+              "state file stores rate = / quantum = lines");
+    }
+    HrRack hc;
+    check(hr_rack_load(&hc) == 0 && hc.rate == 48000 && hc.quantum == 256,
+          "clock profile round-trips through the state file");
+    check(hr_rack_set_clock(&hc, 0, 0) == 0 && hr_rack_save(&hc) == 0,
+          "clearing the clock profile saves");
+    check(hr_rack_load(&hc) == 0 && hc.rate == 0 && hc.quantum == 0,
+          "auto/auto round-trips as no lines");
+    /* a hand-edited non-preset value is ignored, never clamped in */
+    {
+        FILE *hf2 = fopen(path, "r");
+        char buf2[8192] = "";
+        if (hf2) { size_t n = fread(buf2, 1, sizeof(buf2) - 1, hf2); buf2[n] = 0; fclose(hf2); }
+        FILE *wf = fopen(path, "w");
+        fprintf(wf, "rate = 12345\nquantum = 999\nrate = 48000x\n%s", buf2);
+        fclose(wf);
+    }
+    check(hr_rack_load(&hc) == 0 && hc.rate == 0 && hc.quantum == 0,
+          "hand-edited non-preset clock values are ignored (no clamped-in rate)");
+    check(hr_rack_load(&hc) == 0 && hc.count == 1,
+          "clock lines do not disturb the slots");
+    hr_rack_save(&hc); /* restore a clean state for the emitter checks below */
     char tmpname[600];
     snprintf(tmpname, sizeof(tmpname), "%s.tmp%ld", path, (long)getpid());
     check(access(tmpname, F_OK) != 0, "atomic save leaves no temp file");
@@ -221,20 +283,28 @@ int main(void)
     setenv("HURURACK_LATENCY", "16", 1);
     check(hr_latency_frames() == 256, "hr_latency_frames rejects implausibly small values");
 
+    /* node.lock-quantum + session priority ride with the latency request */
     unsetenv("HURURACK_LATENCY");
     reset_file(f);
     check(hr_emit_conf(f, &r3, "hw.sink", err, sizeof(err)) == 0,
           "emit renders with the default latency request");
     slurp(f, out, 65536);
-    int lat_lines = 0;
+    int lat_lines = 0, lock_lines = 0, prio_lines = 0;
     for (const char *p = out; (p = strstr(p, "node.latency")) != NULL; ++p) ++lat_lines;
+    for (const char *p = out; (p = strstr(p, "node.lock-quantum")) != NULL; ++p) ++lock_lines;
+    for (const char *p = out; (p = strstr(p, "priority.session")) != NULL; ++p) ++prio_lines;
     check(lat_lines == 2 && strstr(out, "\"256/48000\"") != NULL,
           "both chain ends request node.latency 256/48000 by default");
+    check(lock_lines == 2 && prio_lines == 2 &&
+          lock_lines == lat_lines && prio_lines == lat_lines,
+          "lock-quantum and priority.session ride with every node.latency request");
     setenv("HURURACK_LATENCY", "0", 1);
     reset_file(f);
     check(hr_emit_conf(f, &r3, "hw.sink", err, sizeof(err)) == 0 &&
-          (slurp(f, out, 65536), strstr(out, "node.latency") == NULL),
-          "HURURACK_LATENCY=0 emits no node.latency (PipeWire default quantum)");
+          (slurp(f, out, 65536), strstr(out, "node.latency") == NULL &&
+           strstr(out, "node.lock-quantum") == NULL &&
+           strstr(out, "priority.session = 2000") == NULL),
+          "HURURACK_LATENCY=0 emits no node.latency, no lock, no priority (PipeWire default quantum)");
     setenv("HURURACK_LATENCY", "512", 1);
     setenv("HURURACK_FS", "44100", 1);
     reset_file(f);

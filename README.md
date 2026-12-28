@@ -24,6 +24,8 @@ hururack-ctl input NAME     # tap that source through the rack (input system = d
 hururack-ctl output NAME    # play the rack to that sink
 hururack-ctl bypass         # true bypass: straight to hardware, no restart (use = back in)
 hururack-ctl latency 256    # pin the graph quantum live (latency auto releases)
+hururack-ctl rate 48000     # force the graph sample rate (rate auto releases)
+hururack-ctl buffer 256     # pin the graph quantum (buffer auto releases)
 hururack-ctl off            # revert (removes the config, restarts PipeWire)
 bash bin/check-all        # rack_check + ctl-check + chain-check (make check)
 bash bin/gui-test           # Qt tests + offscreen window render

@@ -28,6 +28,7 @@ private slots:
     void initTestCase();
     void rackControlsPresent();
     void removeButtonDropsSlot();
+    void clockPickersPresent();
 };
 
 void QmlWiringTests::initTestCase()
@@ -122,6 +123,34 @@ void QmlWiringTests::removeButtonDropsSlot()
     QTest::qWait(150);
     QCOMPARE(rack.slotCount(), 2);
     QCOMPARE(rack.slotList()[1].toMap().value("label").toString(), QStringLiteral("amp_stereo"));
+}
+
+void QmlWiringTests::clockPickersPresent()
+{
+    QTemporaryDir tmp;
+    qputenv("XDG_CONFIG_HOME", (tmp.path() + "/config").toUtf8());
+    qputenv("XDG_RUNTIME_DIR", tmp.path().toUtf8());
+    qputenv("HURURACK_RACK", (tmp.path() + "/config/hururack/rack.conf").toUtf8());
+
+    RackModel rack;
+    rack.demoSeed(); // clock 48000/256, locked
+    Theme theme(QStringLiteral("/nonexistent"));
+    QQmlApplicationEngine engine;
+    QQuickWindow *window = loadWindow(rack, theme, engine);
+    QVERIFY2(window, "Main.qml failed to load");
+    QQuickItem *root = window->contentItem();
+
+    QQuickItem *rate = findByName(root, QStringLiteral("ratePicker"));
+    QQuickItem *buffer = findByName(root, QStringLiteral("bufferPicker"));
+    QVERIFY2(rate && buffer, "rate/buffer pickers not found");
+    QCOMPARE(rate->property("count").toInt(), 6);
+    QCOMPARE(buffer->property("count").toInt(), 6);
+    // The pickers bind through Binding objects (a plain binding dies on the
+    // widget's own activation write): demo's 48000/256 must be the selection.
+    QCOMPARE(rate->property("currentIndex").toInt(), 2);
+    QCOMPARE(buffer->property("currentIndex").toInt(), 2);
+    QCOMPARE(rate->property("currentText").toString(), QStringLiteral("48000 Hz"));
+    QCOMPARE(buffer->property("currentText").toString(), QStringLiteral("256 frames"));
 }
 
 QTEST_MAIN(QmlWiringTests)
