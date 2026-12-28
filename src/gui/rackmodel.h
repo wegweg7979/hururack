@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QByteArray>
 #include <QElapsedTimer>
 #include <QFileSystemWatcher>
 #include <QHash>
@@ -10,6 +11,7 @@
 #include <QTimer>
 #include <QVariantList>
 #include <QVariantMap>
+#include <QVector>
 
 #include "hururack_state.h"
 
@@ -105,8 +107,8 @@ public:
     bool editorInstalled(const QString &editor) const;
     // (Re-)arm the rack.conf watcher after (re)loading state.
     void armStateWatch();
-    // Re-read rack.conf into m_rack (no map rebuild) so a mutator edits the
-    // freshest on-disk state; no-op in demo mode or while a save is pending.
+    // Re-read rack.conf into m_rack (no map rebuild), merging a pending
+    // throttled tick; no-op in demo mode.
     void refreshState();
 
 signals:
@@ -124,6 +126,10 @@ private:
     void runCtl(const QString &action, const QString &busyText, bool structural,
                 const QStringList &args = {});
     void finishCtl(QProcess *p, int rc, const QString &action);
+    QByteArray stateHash() const;
+    int saveStateNow();
+    bool syncPendingToDisk();
+    void onStateFileEvent();
     void scheduleSave();
     void flushSave();
     void markDirtyForApply(const QString &statusText);
@@ -148,6 +154,9 @@ private:
     // Descriptor cache, keyed "plugin|label": slotMap() runs on every
     // slider tick, and dlopen-ing every slot per tick is indefensible.
     mutable QHash<QString, HrPlugin> m_descCache;
+    // Editor binary lookup cache: findExecutable() on every slotMap() tick is
+    // avoided, and demo/offscreen is deterministic without the editor installed.
+    mutable QHash<QString, bool> m_editorCache;
 
     // Device pickers (like huruamp's in/out selectors): raw Pulse names in
     // parallel with human labels, fetched via `hururack-ctl sources|sinks`.
@@ -173,11 +182,26 @@ private:
     QElapsedTimer m_saveClock;
     qint64 m_lastSaveMs = -1;
     bool m_savePending = false;
+    QByteArray m_diskHash; // hash of rack.conf bytes as last loaded or written by us
+    bool m_pendingValid = false;
+    int m_pendingSlot = -1;
+    int m_pendingCtrl = -1;
+    float m_pendingValue = 0.0f;
+
+    // Staged clock profile: a ctl rate/buffer command is in flight until the
+    // poll (or its rc) confirms it; an unstaged half always adopts disk/poll.
+    bool m_clockRateStaged = false;
+    bool m_clockQuantumStaged = false;
+
+    // Per-slot live bypass: -1 unknown (poll writes it unconditionally, so a
+    // stopped plugin falls back to the stored value), else 0/1.
+    QVector<int> m_liveCache;
 
     // rack.conf is also written by `hururack set` (speechfit-gui's preset
     // path) and by hand. Watch it so a recompiled slot list never writes a
     // stale in-memory copy over those edits; we write it ourselves too, so
-    // the watcher is re-armed only after our own save lands.
+    // our own hashed save is ignored and the watcher is re-armed on both
+    // save and reload.
     QFileSystemWatcher m_stateWatcher;
     QTimer m_livePoll; // live bypass flags from the plugins' shared files
 };

@@ -75,6 +75,13 @@ void QmlWiringTests::rackControlsPresent()
     for (int i = 0; i < rack.slotCount(); ++i)
         QVERIFY2(findByName(root, QStringLiteral("bypass_%1").arg(i)),
                  qPrintable(QStringLiteral("bypass button for slot %1 not found").arg(i)));
+    // amp_stereo has no Bypass port: its bypass_2 rectangle exists but is hidden.
+    QQuickItem *ampBypass = findByName(root, QStringLiteral("bypass_2"));
+    QVERIFY2(ampBypass, "bypass button for slot 2 not found");
+    QVERIFY2(!ampBypass->property("visible").toBool(), "amp_stereo has no Bypass port");
+    // Demo's live-bypass cache stays unknown: -1 / bypassLive false.
+    QCOMPARE(rack.slotList()[0].toMap().value("liveBypassed").toInt(), -1);
+    QCOMPARE(rack.slotList()[0].toMap().value("bypassLive").toBool(), false);
     QVERIFY2(findByName(root, QStringLiteral("ctrl_2_0")), "amp_stereo Gain slider not found");
     QVERIFY2(!findByName(root, QStringLiteral("ctrl_0_0")), "hurusat Bypass must not be a slider");
     QVERIFY2(!findByName(root, QStringLiteral("ctrl_1_0")), "flexeq Bypass must not be a slider");

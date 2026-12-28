@@ -144,7 +144,7 @@ ApplicationWindow {
                     }
                 }
                 Text {
-                    text: "↑ ↓ reorder · sliders on generic LADSPA slots"
+                    text: "↑ ↓ reorder · bypass per slot · sliders where shown"
                     font.family: theme.fontFamily
                     font.pixelSize: 11
                     color: theme.muted
@@ -168,9 +168,10 @@ ApplicationWindow {
             delegate: Rectangle {
                 id: slotCard
                 width: slotList.width
-                // A slot with its own editor window (speechfit included)
-                // shows no generic sliders, so its card is header-height:
-                // edit / bypass / ↑ / ↓ / remove only.
+                // A slot with its own editor window (speechfit included),
+                // when that editor window is installed, shows no generic
+                // sliders, so its card is header-height: edit / bypass /
+                // ↑ / ↓ / remove only.
                 height: slotCard.slotData.controls.length > 0 ? 46 + ctlFlow.height : 46
                 radius: 4
                 color: theme.darkBackground
@@ -215,18 +216,24 @@ ApplicationWindow {
                     Rectangle {
                         objectName: "bypass_" + slotCard.slotIndex
                         visible: slotCard.slotData.hasBypass === true
+                        readonly property bool shownBypassed:
+                            slotCard.slotData.bypassLive === true
+                                ? slotCard.slotData.liveBypassed === 1
+                                : slotCard.slotData.bypassed === true
                         width: 104; height: 24; radius: 3
-                        color: slotCard.slotData.bypassed === true ? theme.yellow : theme.lighterBackground
+                        color: shownBypassed ? theme.yellow : theme.lighterBackground
                         Text {
                             anchors.centerIn: parent
-                            text: "bypass: " + (slotCard.slotData.bypassed === true ? "on" : "off")
+                            text: "bypass: " + (parent.shownBypassed ? "on" : "off")
                             font.family: theme.fontFamily
                             font.pixelSize: 11
-                            color: slotCard.slotData.bypassed === true ? theme.darkBackground : theme.foreground
+                            color: parent.shownBypassed ? theme.darkBackground : theme.foreground
                         }
                         MouseArea {
                             anchors.fill: parent
                             cursorShape: Qt.PointingHandCursor
+                            // The click toggles the stored control while the
+                            // label shows live state, converging on the next apply.
                             onClicked: {
                                 if (slotCard.slotData.bypassIndex >= 0)
                                     rack.setControl(slotCard.slotIndex, slotCard.slotData.bypassIndex,
@@ -294,10 +301,11 @@ ApplicationWindow {
                 }
 
                 // Generic controls only: a slot with its own editor window
-                // (speechfit included) keeps just edit / bypass / ↑ / ↓ /
-                // remove here — its sliders would only fight the real
-                // window's shared-mmap edits. Bypass is the header button
-                // above, so it never appears here either.
+                // (speechfit included), when that editor window is installed,
+                // keeps just edit / bypass / ↑ / ↓ / remove here — its
+                // sliders would only fight the real window's shared-mmap
+                // edits. Bypass is the header button above, so it never
+                // appears here either.
                 Flow {
                     id: ctlFlow
                     visible: slotCard.slotData.controls.length > 0

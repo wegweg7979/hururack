@@ -4,9 +4,11 @@
 
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QTemporaryDir>
+#include <cstring>
 
 #include "rackmodel.h"
 
@@ -21,6 +23,8 @@ private slots:
     void editorsCoverOwnPlugins();
     void slotBypassIsAButtonNotASlider();
     void externalStateEditSurvivesSave();
+    void externalClockEditSurvivesSave();
+    void pendingTickSurvivesOwnSave();
     void liveBypassFlagWins();
     void editMoveRemove();
     void demoDoesNotWriteState();
@@ -38,6 +42,7 @@ void GuiTests::init()
     qputenv("XDG_RUNTIME_DIR", m_tmp->path().toUtf8());
     qputenv("HURURACK_RACK", (m_tmp->path() + "/config/hururack/rack.conf").toUtf8());
     qunsetenv("HURUSAT_SHARED");
+    qunsetenv("FLEXEQ_SHARED");
 }
 
 void GuiTests::cleanup()
@@ -54,6 +59,54 @@ static QVariantMap findAvail(const QVariantList &list, const QString &label)
     }
     return {};
 }
+
+static QString statePath()
+{
+    return QString::fromLocal8Bit(qgetenv("HURURACK_RACK"));
+}
+
+static bool writeStateFile(const QByteArray &data)
+{
+    const QString path = statePath();
+    if (!QDir().mkpath(QFileInfo(path).absolutePath())) return false;
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+    const bool ok = f.write(data) == data.size();
+    f.close();
+    return ok;
+}
+
+static QByteArray readStateFile()
+{
+    QFile f(statePath());
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    const QByteArray data = f.readAll();
+    f.close();
+    return data;
+}
+
+static bool slotControlIs(const RackModel &rack, int slot, int ctrlIndex, double expected)
+{
+    const QVariantList ctrls =
+        rack.slotList().value(slot).toMap().value("controls").toList();
+    for (const QVariant &v : ctrls) {
+        const QVariantMap cm = v.toMap();
+        if (cm.value("index").toInt() == ctrlIndex)
+            return qAbs(cm.value("value").toDouble() - expected) < 1e-4;
+    }
+    return false;
+}
+
+// Temporarily swap PATH for one test (restored on return, including QVERIFY
+// early returns); never export into the enclosing shell.
+struct PathGuard {
+    QByteArray old;
+    explicit PathGuard(const QByteArray &value) : old(qgetenv("PATH"))
+    {
+        qputenv("PATH", value);
+    }
+    ~PathGuard() { qputenv("PATH", old); }
+};
 
 void GuiTests::catalogAndAdd()
 {
@@ -145,16 +198,23 @@ void GuiTests::externalStateEditSurvivesSave()
     // every save, so an external edit made behind its back must survive the
     // next save — the watcher reloads on the external write, and each
     // mutator re-reads before editing (refreshState).
+    //
+    // Pre-create the config dir + minimal rack.conf BEFORE constructing the
+    // model so even the old watcher (file-only, armed only when the file
+    // existed) arms, making the watcher-isolation check an honest one.
+    QVERIFY(writeStateFile("# hururack - ordered audio chain\n"));
+    // Keep editor binaries off PATH here so speechfit's generic controls stay
+    // in slotList (the watcher assertion reads control 0 from slotList).
+    PathGuard pathGuard("/usr/bin:/bin");
     RackModel rack;
     const QVariantMap sf = findAvail(rack.available(), QStringLiteral("speechfit_stereo"));
     if (sf.isEmpty()) QSKIP("speechfit_stereo not in the scanned catalog");
     rack.addPlugin(sf.value("label").toString(), sf.value("plugin").toString());
-    const QString statePath = QString::fromLocal8Bit(qgetenv("HURURACK_RACK"));
 
     // External edit: change control 0 (speechfit's Highpass) behind the
     // window's back, as `hururack set 0 0 200` would.
     {
-        QFile f(statePath);
+        QFile f(statePath());
         QVERIFY(f.open(QIODevice::ReadOnly));
         QString text = QString::fromLocal8Bit(f.readAll());
         f.close();
@@ -166,50 +226,114 @@ void GuiTests::externalStateEditSurvivesSave()
         f.write(text.toUtf8());
         f.close();
     }
-    QTest::qWait(300); // let the watcher deliver fileChanged
+    // Watcher isolation: with NO mutator called in between, the model alone
+    // must pick up the external edit.
+    QTRY_VERIFY_WITH_TIMEOUT(slotControlIs(rack, 0, 0, 200.0), 3000);
 
     // The bypass-button write must land on the fresh state, not restore
     // the stale preset: control 0 stays 200, bypass becomes 1.
     rack.setControl(0, 18, 1.0);
-    QFile f(statePath);
-    QVERIFY(f.open(QIODevice::ReadOnly));
-    const QByteArray text = f.readAll();
-    f.close();
+    const QByteArray text = readStateFile();
     QVERIFY2(text.contains("control = 0 200"),
              qPrintable(QStringLiteral("external edit lost (got: %1)").arg(QString::fromLocal8Bit(text))));
     QVERIFY2(text.contains("control = 18 1"),
              qPrintable(QStringLiteral("bypass toggle not stored (got: %1)").arg(QString::fromLocal8Bit(text))));
 }
 
+void GuiTests::externalClockEditSurvivesSave()
+{
+    // An external edit to the clock profile made immediately before a slot
+    // edit must survive it: no staged snapshot may restamp the old rate over
+    // the externally written value.
+    QVERIFY(writeStateFile("rate = 48000\n"));
+    RackModel rack;
+    const QVariantMap amp = findAvail(rack.available(), QStringLiteral("amp_stereo"));
+    QVERIFY(!amp.isEmpty());
+    rack.addPlugin(amp.value("label").toString(), amp.value("plugin").toString());
+
+    // Rewrite the file externally (no qWait / event-loop turn).
+    {
+        const QByteArray cur = readStateFile();
+        QString text = QString::fromLocal8Bit(cur);
+        QVERIFY2(text.contains(QStringLiteral("rate = 48000")),
+                 qPrintable(QStringLiteral("no rate line to edit (got: %1)").arg(text)));
+        text.replace(QRegularExpression(QStringLiteral("rate = 48000")),
+                     QStringLiteral("rate = 44100"));
+        QVERIFY(writeStateFile(text.toUtf8()));
+    }
+    rack.setControl(0, 0, 0.5);
+    const QByteArray text = readStateFile();
+    QVERIFY2(text.contains("rate = 44100"),
+             qPrintable(QStringLiteral("external clock edit lost (got: %1)").arg(QString::fromLocal8Bit(text))));
+    QCOMPARE(rack.clockRate(), 44100);
+}
+
+void GuiTests::pendingTickSurvivesOwnSave()
+{
+    // Pre-create rack.conf so the watcher is armed for the model's own saves.
+    // The watcher event from the immediate save must not drop the throttled
+    // second tick: the last drag value has to reach disk and slotList.
+    QVERIFY(writeStateFile("# hururack - ordered audio chain\n"));
+    RackModel rack;
+    const QVariantMap amp = findAvail(rack.available(), QStringLiteral("amp_stereo"));
+    QVERIFY(!amp.isEmpty());
+    rack.addPlugin(amp.value("label").toString(), amp.value("plugin").toString());
+
+    rack.setControl(0, 0, 0.25); // immediate save
+    rack.setControl(0, 0, 0.75); // throttled, pending
+    QTest::qWait(600);           // watcher event for save 1 + timer flush of tick 2
+
+    const QByteArray text = readStateFile();
+    QVERIFY2(text.contains("control = 0 0.75"),
+             qPrintable(QStringLiteral("pending tick lost (got: %1)").arg(QString::fromLocal8Bit(text))));
+    QVERIFY2(slotControlIs(rack, 0, 0, 0.75),
+             "slotList does not show the pending tick's value");
+}
+
 void GuiTests::liveBypassFlagWins()
 {
     // A running own-plugin publishes its bypass flag in its shared file;
-    // the header button must show that live value, not the stored one.
+    // slotList keeps the STORED bypassed value and carries the live one
+    // separately (liveBypassed/bypassLive) so the QML label can prefer live
+    // state and fall back to stored when the plugin is stopped.
     // flexeq's FeqShared publishes pseq/running/bypassed at 732/736/740.
     const QString shared = m_tmp->path() + "/flexeq-test.shared";
     qputenv("FLEXEQ_SHARED", shared.toUtf8());
-    {
+    auto writeShared = [&shared](uint32_t magic, int pseq, int running, int bypassed) {
         QFile f(shared);
-        QVERIFY(f.open(QIODevice::WriteOnly));
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
         QByteArray blob(1024, '\0');
-        const uint32_t magic = 0x46455132u;
         memcpy(blob.data(), &magic, 4);
         auto *ints = reinterpret_cast<int *>(blob.data());
-        ints[732 / 4] = 2;   // pseq (even, stable)
-        ints[736 / 4] = 1;   // running
-        ints[740 / 4] = 1;   // bypassed
+        ints[732 / 4] = pseq;
+        ints[736 / 4] = running;
+        ints[740 / 4] = bypassed;
         f.write(blob);
         f.close();
-    }
+    };
+    writeShared(0x46455132u, 2, 1, 1);
 
     RackModel rack;
     const QVariantMap eq = findAvail(rack.available(), QStringLiteral("flexeq_eq"));
     if (eq.isEmpty()) QSKIP("flexeq_eq not in the scanned catalog");
     rack.addPlugin(eq.value("label").toString(), eq.value("plugin").toString());
-    // Stored value is 0 (fresh slot), shared file says bypassed=1.
-    QCOMPARE(rack.slotList()[0].toMap().value("bypassed").toBool(), true);
+    // Stored value is 0 (fresh slot); slotList's "bypassed" stays stored.
+    QCOMPARE(rack.slotList()[0].toMap().value("bypassed").toBool(), false);
     QCOMPARE(rack.liveBypassed(QStringLiteral("flexeq_eq")), 1);
     QCOMPARE(rack.liveBypassed(QStringLiteral("amp_stereo")), -1); // no reader
+    // The 500 ms poll publishes the live flag into slotList.
+    QTRY_VERIFY_WITH_TIMEOUT(
+        rack.slotList()[0].toMap().value("liveBypassed").toInt() == 1
+            && rack.slotList()[0].toMap().value("bypassLive").toBool() == true,
+        3000);
+
+    // Negative direct reads: odd pseq, stopped plugin, wrong magic.
+    writeShared(0x46455132u, 3, 1, 1);
+    QCOMPARE(rack.liveBypassed(QStringLiteral("flexeq_eq")), -1);
+    writeShared(0x46455132u, 2, 0, 1);
+    QCOMPARE(rack.liveBypassed(QStringLiteral("flexeq_eq")), -1);
+    writeShared(0xdeadbeefu, 2, 1, 1);
+    QCOMPARE(rack.liveBypassed(QStringLiteral("flexeq_eq")), -1);
 
     qunsetenv("FLEXEQ_SHARED");
 }
@@ -383,7 +507,13 @@ void GuiTests::clockProfile()
     s.write("#!/bin/sh\n"
             "echo \"$*\" >> \"" + (m_tmp->path() + "/ctl.log").toUtf8() + "\"\n"
             "case \"$1\" in\n"
-            "  rate|buffer) echo \"$1=$2\" ;;\n"
+            "  rate|buffer)\n"
+            "    echo \"$1=$2\"\n"
+            // The real ctl persists the picked half to rack.conf itself.
+            "    if [ \"$1\" = rate ]; then key=rate; else key=quantum; fi\n"
+            "    if [ -n \"$HURURACK_RACK\" ] && [ -f \"$HURURACK_RACK\" ]; then\n"
+            "      awk -v k=\"$key\" -v v=\"$2\" 'BEGIN{done=0} $0 ~ \"^\" k \" = \" {print k \" = \" v; done=1; next} {print} END{if(!done) print k \" = \" v}' \"$HURURACK_RACK\" > \"$HURURACK_RACK.tmp.$$\" && mv \"$HURURACK_RACK.tmp.$$\" \"$HURURACK_RACK\"\n"
+            "    fi ;;\n"
             "  status) echo \"chain_on=0\"; echo \"bypassed=0\"; echo \"input=system\"; echo \"rate=48000\"; echo \"quantum=256\"; echo \"clock_live=0\" ;;\n"
             "  sources|sinks) : ;;\n"
             "esac\n");

@@ -1,5 +1,8 @@
 #include "rackmodel.h"
 
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QStandardPaths>
 
@@ -17,17 +20,29 @@ namespace {
 const int kFs = hr_default_fs(); // $HURURACK_FS or 48000, as in the CLI
 
 // Dedicated editor windows for our own plugins; empty for generic LADSPA.
-// Single source of truth for both the slot cards and openEditor().
-QString editorForLabel(const char *label)
+// Single source of truth for both the slot cards and openEditor(). The
+// plugin's .so basename must match too: a state file (or a foreign LADSPA)
+// can reuse one of our labels with a different plugin, and opening our
+// window for it would edit the wrong plugin's shared file.
+QString editorForLabel(const char *label, const char *pluginPath)
 {
-    if (!strcmp(label, "hurusat_sat")) return QStringLiteral("hurusat-gui");
-    if (!strcmp(label, "flexeq_eq")) return QStringLiteral("flexeq-gui");
-    if (!strcmp(label, "speechfit_stereo")) return QStringLiteral("speechfit-gui");
-    if (!strcmp(label, "huruverb_reverb")) return QStringLiteral("huruverb-gui");
-    if (!strcmp(label, "hurukey_synth")) return QStringLiteral("hurukey-gui");
-    if (!strcmp(label, "huruexciter_ax")) return QStringLiteral("huruexciter-gui");
-    if (!strcmp(label, "hurumeter_meter")) return QStringLiteral("hurumeter-gui");
-    if (!strcmp(label, "hurusampler")) return QStringLiteral("hurusampler-gui");
+    const QString so = QFileInfo(QString::fromLocal8Bit(pluginPath)).fileName();
+    if (!strcmp(label, "hurusat_sat") && so == QStringLiteral("hurusat.so"))
+        return QStringLiteral("hurusat-gui");
+    if (!strcmp(label, "flexeq_eq") && so == QStringLiteral("flexeq.so"))
+        return QStringLiteral("flexeq-gui");
+    if (!strcmp(label, "speechfit_stereo") && so == QStringLiteral("speechfit.so"))
+        return QStringLiteral("speechfit-gui");
+    if (!strcmp(label, "huruverb_reverb") && so == QStringLiteral("huruverb.so"))
+        return QStringLiteral("huruverb-gui");
+    if (!strcmp(label, "hurukey_synth") && so == QStringLiteral("hurukey.so"))
+        return QStringLiteral("hurukey-gui");
+    if (!strcmp(label, "huruexciter_ax") && so == QStringLiteral("huruexciter.so"))
+        return QStringLiteral("huruexciter-gui");
+    if (!strcmp(label, "hurumeter_meter") && so == QStringLiteral("hurumeter.so"))
+        return QStringLiteral("hurumeter-gui");
+    if (!strcmp(label, "hurusampler") && so == QStringLiteral("hurusampler.so"))
+        return QStringLiteral("hurusampler-gui");
     return {};
 }
 
@@ -105,39 +120,48 @@ int readLiveBypass(const LiveBypassSpec &sp)
         if (mem != MAP_FAILED) {
             const auto *bytes = static_cast<const char *>(mem);
             const auto *u32 = reinterpret_cast<const uint32_t *>(bytes);
+            const uint32_t magic = len >= 4 ? __atomic_load_n(&u32[0], __ATOMIC_RELAXED) : 0;
             if (sp.fromMeter) {
                 // SfMeter (speechfit_dsp.h): magic, seq, active, ...,
                 // applied[18], bypassed (offset measured against the
                 // header). sf_meter_bypass() publishes with a single seq
                 // bump, but the processing publish bumps before and after,
                 // so an even, stable seq means no writer is mid-publish.
-                if (u32[0] == sp.magic) { // SF_METER_MAGIC
-                    const unsigned s1 = u32[1];
-                    if (!(s1 & 1u)) {
-                        const int off = sp.pseqOffset;
-                        if (off + 4 <= static_cast<int>(len)) {
-                            const int *p = reinterpret_cast<const int *>(bytes + off);
-                            const int val = *p != 0 ? 1 : 0;
-                            __atomic_thread_fence(__ATOMIC_ACQUIRE);
-                            if (u32[1] == s1) result = val;
-                        }
+                const int off = sp.pseqOffset;
+                if (magic == sp.magic && len >= 12 && off >= 0
+                    && off + 4 <= static_cast<int>(len)) { // SF_METER_MAGIC
+                    for (int attempt = 0; attempt < 3; ++attempt) {
+                        const unsigned s1 = __atomic_load_n(&u32[1], __ATOMIC_ACQUIRE);
+                        if (s1 & 1u) continue;
+                        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                        const uint32_t active = __atomic_load_n(&u32[2], __ATOMIC_RELAXED);
+                        int byp = 0;
+                        memcpy(&byp, bytes + off, 4);
+                        const unsigned s2 = __atomic_load_n(&u32[1], __ATOMIC_ACQUIRE);
+                        if (s1 != s2) continue;
+                        if (active != 0) result = byp != 0 ? 1 : 0;
+                        break;
                     }
                 }
-            } else if (u32[0] == sp.magic) {
+            } else if (magic == sp.magic) {
                 // pseq, running, bypassed: consecutive ints under the
                 // publish seqlock. A stopped plugin publishes running=0,
                 // which fails closed to the rack.conf value.
                 const int off = sp.pseqOffset;
-                if (off + 12 <= static_cast<int>(len)) {
+                if (off >= 0 && off + 12 <= static_cast<int>(len)) {
                     const auto *pseq = reinterpret_cast<const uint32_t *>(bytes + off);
-                    const int *running = reinterpret_cast<const int *>(bytes + off + 4);
-                    const int *bypassed = reinterpret_cast<const int *>(bytes + off + 8);
-                    const unsigned s1 = *pseq;
-                    if (!(s1 & 1u)) {
-                        const int run = *running;
-                        const int byp = *bypassed;
+                    for (int attempt = 0; attempt < 3; ++attempt) {
+                        const unsigned s1 = __atomic_load_n(pseq, __ATOMIC_ACQUIRE);
+                        if (s1 & 1u) continue;
                         __atomic_thread_fence(__ATOMIC_ACQUIRE);
-                        if (*pseq == s1 && run != 0) result = byp != 0 ? 1 : 0;
+                        int run = 0;
+                        int byp = 0;
+                        memcpy(&run, bytes + off + 4, 4);
+                        memcpy(&byp, bytes + off + 8, 4);
+                        const unsigned s2 = __atomic_load_n(pseq, __ATOMIC_ACQUIRE);
+                        if (s1 != s2) continue;
+                        if (run != 0) result = byp != 0 ? 1 : 0;
+                        break;
                     }
                 }
             }
@@ -149,7 +173,8 @@ int readLiveBypass(const LiveBypassSpec &sp)
 }
 }  // namespace
 
-RackModel::RackModel(QObject *parent) : QObject(parent)
+RackModel::RackModel(QObject *parent)
+    : QObject(parent), m_liveCache(HR_MAX_SLOTS, -1)
 {
     m_chainPoll.setInterval(3000);
     connect(&m_chainPoll, &QTimer::timeout, this, &RackModel::refreshChain);
@@ -159,19 +184,25 @@ RackModel::RackModel(QObject *parent) : QObject(parent)
     connect(&m_saveTimer, &QTimer::timeout, this, &RackModel::flushSave);
     m_saveClock.start();
 
-    // Live bypass flags (README "Live edits"): STDMETHOD read-only poll so
+    // Live bypass flags (README "Live edits"): read-only poll so
     // the header button tracks what the running plugin reports, not just
     // what rack.conf says. Cheap: one stat+mmap per owned slot per tick.
+    // The cache is written unconditionally (including -1) so a stopped
+    // plugin falls back to the stored value.
     m_livePoll.setInterval(500);
     connect(&m_livePoll, &QTimer::timeout, this, [this] {
         if (m_demo) return;
         bool changed = false;
         for (int i = 0; i < m_rack.count; ++i) {
             const int live = liveBypassed(QString::fromLatin1(m_rack.slot[i].label));
-            if (live < 0) continue;
+            if (i < m_liveCache.size()) m_liveCache[i] = live;
             QVariantMap m = m_slots.value(i).toMap();
-            if (m.value(QStringLiteral("bypassed")).toBool() != (live != 0)) {
-                m.insert(QStringLiteral("bypassed"), live != 0);
+            if (m.isEmpty()) continue;
+            const int oldLive = m.value(QStringLiteral("liveBypassed"), -1).toInt();
+            const bool oldLiveFlag = m.value(QStringLiteral("bypassLive")).toBool();
+            if (oldLive != live || oldLiveFlag != (live >= 0)) {
+                m.insert(QStringLiteral("liveBypassed"), live);
+                m.insert(QStringLiteral("bypassLive"), live >= 0);
                 m_slots[i] = m;
                 changed = true;
             }
@@ -182,13 +213,13 @@ RackModel::RackModel(QObject *parent) : QObject(parent)
 
     // rack.conf is written by `hururack set` too (speechfit-gui's preset
     // path). Watch it and reload on external edits, so our own saves never
-    // write a stale in-memory copy over them. Our saves re-arm the watch
-    // (hr_rack_save renames over the path, which drops the watch).
-    connect(&m_stateWatcher, &QFileSystemWatcher::fileChanged, this, [this](const QString &path) {
-        if (m_demo) return;
-        m_stateWatcher.addPath(path); // rename-over dropped it; re-arm
-        reloadState();
-    });
+    // write a stale in-memory copy over them. hr_rack_save renames over the
+    // path, so the directory watch survives and saveStateNow()/reloadState()
+    // re-arm both watches; our own save is ignored by content hash.
+    connect(&m_stateWatcher, &QFileSystemWatcher::fileChanged,
+            this, &RackModel::onStateFileEvent);
+    connect(&m_stateWatcher, &QFileSystemWatcher::directoryChanged,
+            this, &RackModel::onStateFileEvent);
 
     HrCatalog cat;
     char err[256] = "";
@@ -234,18 +265,75 @@ void RackModel::setStatus(const QString &s)
     emit statusChanged();
 }
 
+QByteArray RackModel::stateHash() const
+{
+    char path[HR_PATH_LEN] = "";
+    if (hr_rack_path(path, sizeof(path)) != 0) return {};
+    QFile f(QString::fromLocal8Bit(path));
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    const QByteArray data = f.readAll();
+    f.close();
+    return QCryptographicHash::hash(data, QCryptographicHash::Sha256);
+}
+
+int RackModel::saveStateNow()
+{
+    if (m_demo) return 0;
+    if (hr_rack_save(&m_rack) != 0) return -1;
+    m_diskHash = stateHash();
+    m_pendingValid = false;
+    armStateWatch();
+    return 0;
+}
+
+bool RackModel::syncPendingToDisk()
+{
+    if (m_demo) return false;
+    HrRack fresh;
+    memset(&fresh, 0, sizeof(fresh));
+    if (hr_rack_load(&fresh) != 0) return false; // keep m_rack; never overwrite a corrupt file
+    m_rack = fresh;
+    // A staged clock half wins over disk; an unstaged half adopts disk.
+    if (m_clockRateStaged)
+        m_rack.rate = m_clockRate;
+    else
+        m_clockRate = m_rack.rate;
+    if (m_clockQuantumStaged)
+        m_rack.quantum = m_clockQuantum;
+    else
+        m_clockQuantum = m_rack.quantum;
+    m_diskHash = stateHash();
+    if (m_pendingValid) {
+        if (m_pendingSlot >= 0 && m_pendingSlot < m_rack.count
+            && hr_rack_set(&m_rack, m_pendingSlot, m_pendingCtrl, m_pendingValue) == 0) {
+            saveStateNow(); // clears the pending descriptor
+        } else {
+            m_pendingValid = false; // external edit removed the slot — drop our tick
+        }
+    }
+    armStateWatch();
+    return true;
+}
+
+void RackModel::onStateFileEvent()
+{
+    if (m_demo) return;
+    armStateWatch();
+    const QByteArray cur = stateHash();
+    if (!cur.isEmpty() && cur == m_diskHash) return;    // our own save
+    if (cur.isEmpty() && m_diskHash.isEmpty()) return;  // still absent
+    reloadState();
+}
+
 void RackModel::reloadState()
 {
-    // An external edit (the watcher, below) wins over a pending throttled
-    // save: flushing it would write our stale copy back over theirs. Only
-    // an explicit reloadState() caller mid-drag hits this, and the drag's
-    // next tick re-applies its value on top of the fresh state.
-    if (m_savePending) { m_savePending = false; m_saveTimer.stop(); }
+    if (!m_demo) syncPendingToDisk();
     m_descCache.clear();
+    m_liveCache = QVector<int>(HR_MAX_SLOTS, -1);
     if (!m_demo && hr_rack_load(&m_rack) != 0)
         setStatus(QStringLiteral("cannot read the rack state file — check its permissions"));
-    m_clockRate = m_rack.rate;
-    m_clockQuantum = m_rack.quantum;
+    // clock members: unstaged halves adopted by syncPendingToDisk above;
+    // staged display values stay.
     buildMaps();
     emit slotsChanged();
     emit clockChanged();
@@ -258,8 +346,11 @@ void RackModel::armStateWatch()
     char path[HR_PATH_LEN] = "";
     if (hr_rack_path(path, sizeof(path)) != 0) return;
     const QString p = QString::fromLocal8Bit(path);
-    if (m_stateWatcher.files().contains(p)) return;
-    m_stateWatcher.addPath(p);
+    const QString dir = QFileInfo(p).absolutePath();
+    if (QDir(dir).exists() && !m_stateWatcher.directories().contains(dir))
+        m_stateWatcher.addPath(dir); // exists checks failure ignored; retried each save/reload
+    if (QFileInfo::exists(p) && !m_stateWatcher.files().contains(p))
+        m_stateWatcher.addPath(p);
 }
 
 int RackModel::liveBypassed(const QString &label) const
@@ -272,8 +363,13 @@ int RackModel::liveBypassed(const QString &label) const
 
 bool RackModel::editorInstalled(const QString &editor) const
 {
-    return !editor.isEmpty()
-        && !QStandardPaths::findExecutable(editor).isEmpty();
+    if (editor.isEmpty()) return false;
+    const auto it = m_editorCache.constFind(editor);
+    if (it != m_editorCache.constEnd()) return it.value();
+    // Demo/offscreen is deterministic without any editor binary installed.
+    const bool installed = m_demo || !QStandardPaths::findExecutable(editor).isEmpty();
+    m_editorCache.insert(editor, installed);
+    return installed;
 }
 
 QVariantMap RackModel::slotMap(int i) const
@@ -285,7 +381,7 @@ QVariantMap RackModel::slotMap(int i) const
     m.insert(QStringLiteral("plugin"), QString::fromLatin1(s.plugin));
     m.insert(QStringLiteral("generator"), s.generator != 0);
     QString name = QString::fromLatin1(s.label);
-    const QString editor = editorForLabel(s.label);
+    const QString editor = editorForLabel(s.label, s.plugin);
 
     // Descriptors are cached: this runs on every slider tick during a
     // drag, and dlopen-ing every slot each time would stutter badly.
@@ -317,10 +413,6 @@ QVariantMap RackModel::slotMap(int i) const
     bool bypassed = false;
     if (havePlugin) {
         name = QString::fromLatin1(p.name);
-        // The running plugin's published bypass (its shared file) wins over
-        // the stored rack.conf value when readable: the header button must
-        // show what the audio is actually doing.
-        const int live = liveBypassed(QString::fromLatin1(s.label));
         for (int c = 0; c < p.n_ctrl && c < HR_MAX_CTRL; ++c) {
             const HrCtrl &hc = p.ctrl[c];
             float v = hr_ctrl_default(&hc, kFs);
@@ -338,7 +430,7 @@ QVariantMap RackModel::slotMap(int i) const
             if (isBypassControl(hc, lo, hi)) {
                 hasBypass = true;
                 bypassIndex = c;
-                bypassed = live >= 0 ? (live != 0) : (v > 0.5f);
+                bypassed = v > 0.5f; // stored value; live state comes from m_liveCache
                 continue;
             }
             if (hasEditor) continue; // owned by the plugin's own window
@@ -359,9 +451,12 @@ QVariantMap RackModel::slotMap(int i) const
     m.insert(QStringLiteral("name"), name);
     m.insert(QStringLiteral("controls"), ctrls);
     m.insert(QStringLiteral("editor"), editor);
+    const int live = (i >= 0 && i < m_liveCache.size()) ? m_liveCache.at(i) : -1;
     m.insert(QStringLiteral("hasBypass"), hasBypass);
     m.insert(QStringLiteral("bypassIndex"), bypassIndex);
     m.insert(QStringLiteral("bypassed"), bypassed);
+    m.insert(QStringLiteral("liveBypassed"), live);
+    m.insert(QStringLiteral("bypassLive"), live >= 0);
     return m;
 }
 
@@ -371,25 +466,15 @@ void RackModel::buildMaps()
     for (int i = 0; i < m_rack.count; ++i) m_slots.append(slotMap(i));
 }
 
-static int saveIfLive(HrRack *r, bool demo)
-{
-    if (demo) return 0;
-    return hr_rack_save(r);
-}
-
-// Re-read rack.conf into m_rack without rebuilding the maps. Called at the
-// top of the mutators when no throttled save is pending, so an edit always
+// Re-read rack.conf into m_rack without rebuilding the maps, merging any
+// pending throttled tick. Called at the top of the mutators so an edit always
 // applies to the freshest on-disk state — `hururack set` (speechfit-gui's
 // preset path) edits the same file, and a stale in-memory copy written back
-// whole would silently undo those edits. While a save IS pending (middle
-// of a slider drag) we skip it: reloading would drop the in-flight tick,
-// and the watcher reload below handles external edits during a drag.
+// whole would silently undo those edits — while a slider drag's last tick is
+// preserved instead of dropped.
 void RackModel::refreshState()
 {
-    if (m_demo || m_savePending) return;
-    HrRack fresh;
-    memset(&fresh, 0, sizeof(fresh));
-    if (hr_rack_load(&fresh) == 0) m_rack = fresh;
+    if (!m_demo) syncPendingToDisk();
 }
 
 // Slider drags fire setControl per pixel: save the first edit immediately,
@@ -401,7 +486,7 @@ void RackModel::scheduleSave()
     if (m_lastSaveMs < 0 || now - m_lastSaveMs >= 200) {
         m_savePending = false;
         m_saveTimer.stop();
-        if (saveIfLive(&m_rack, false) != 0)
+        if (saveStateNow() != 0)
             setStatus(QStringLiteral("could not write the rack state file"));
         else
             m_lastSaveMs = m_saveClock.elapsed();
@@ -413,13 +498,12 @@ void RackModel::scheduleSave()
 
 void RackModel::flushSave()
 {
-    if (!m_savePending) return;
+    if (m_demo || (!m_savePending && !m_pendingValid)) return;
+    syncPendingToDisk();
     m_savePending = false;
     m_saveTimer.stop();
-    if (saveIfLive(&m_rack, m_demo) != 0)
-        setStatus(QStringLiteral("could not write the rack state file"));
-    else
-        m_lastSaveMs = m_saveClock.elapsed();
+    buildMaps();
+    emit slotsChanged();
 }
 
 // Structural edits used to restart PipeWire per click (and were silently
@@ -446,20 +530,13 @@ void RackModel::addPlugin(const QString &label, const QString &plugin)
                       .arg(label).arg(p.n_in).arg(p.n_out));
         return;
     }
-    // refreshState() reloads rack.conf wholesale, which would drop the
-    // clock profile setClockRate() has only staged in m_rack (the ctl owns
-    // the on-disk write, asynchronously). Re-stamp it after the reload.
-    const int stagedRate = m_clockRate;
-    const int stagedQuantum = m_clockQuantum;
     refreshState();
-    m_rack.rate = stagedRate;
-    m_rack.quantum = stagedQuantum;
     const int idx = hr_rack_add(&m_rack, &p, kFs);
     if (idx < 0) {
         setStatus(QStringLiteral("rack is full (max %1 slots)").arg(HR_MAX_SLOTS));
         return;
     }
-    if (saveIfLive(&m_rack, m_demo) != 0) {
+    if (saveStateNow() != 0) {
         setStatus(QStringLiteral("could not write the rack state file"));
         return;
     }
@@ -472,15 +549,15 @@ void RackModel::addPlugin(const QString &label, const QString &plugin)
 void RackModel::removeSlot(int index)
 {
     if (index < 0 || index >= m_rack.count) return;
-    const int stagedRate = m_clockRate;
-    const int stagedQuantum = m_clockQuantum;
     refreshState();
-    m_rack.rate = stagedRate;
-    m_rack.quantum = stagedQuantum;
-    if (index < 0 || index >= m_rack.count) return;
+    if (index < 0 || index >= m_rack.count) {
+        buildMaps();
+        emit slotsChanged();
+        return;
+    }
     const QString lbl = QString::fromLatin1(m_rack.slot[index].label);
     hr_rack_remove(&m_rack, index);
-    if (saveIfLive(&m_rack, m_demo) != 0) {
+    if (saveStateNow() != 0) {
         setStatus(QStringLiteral("could not write the rack state file"));
         return;
     }
@@ -492,13 +569,13 @@ void RackModel::removeSlot(int index)
 
 void RackModel::moveSlot(int index, int dir)
 {
-    const int stagedRate = m_clockRate;
-    const int stagedQuantum = m_clockQuantum;
     refreshState();
-    m_rack.rate = stagedRate;
-    m_rack.quantum = stagedQuantum;
-    if (hr_rack_move(&m_rack, index, dir) != 0) return;
-    if (saveIfLive(&m_rack, m_demo) != 0) {
+    if (hr_rack_move(&m_rack, index, dir) != 0) {
+        buildMaps();
+        emit slotsChanged();
+        return;
+    }
+    if (saveStateNow() != 0) {
         setStatus(QStringLiteral("could not write the rack state file"));
         return;
     }
@@ -510,18 +587,20 @@ void RackModel::moveSlot(int index, int dir)
 
 void RackModel::setControl(int slot, int ctrlIndex, double value)
 {
-    if (slot < 0 || slot >= m_rack.count) return;
     // Edit the freshest on-disk state (see refreshState): a bypass-button
     // click after speechfit-gui rewrote the slot must not restore the old
-    // preset from our stale copy. The staged clock profile survives the
-    // reload (see addPlugin).
-    const int stagedRate = m_clockRate;
-    const int stagedQuantum = m_clockQuantum;
+    // preset from our stale copy.
     refreshState();
-    m_rack.rate = stagedRate;
-    m_rack.quantum = stagedQuantum;
-    if (slot < 0 || slot >= m_rack.count) return;
+    if (slot < 0 || slot >= m_rack.count) {
+        buildMaps();
+        emit slotsChanged();
+        return;
+    }
     if (hr_rack_set(&m_rack, slot, ctrlIndex, (float)value) != 0) return;
+    m_pendingValid = true;
+    m_pendingSlot = slot;
+    m_pendingCtrl = ctrlIndex;
+    m_pendingValue = (float)value;
     scheduleSave();
     buildMaps();
     emit slotsChanged();
@@ -610,6 +689,7 @@ void RackModel::setClockRate(int rate)
     if (m_chainBusy) return;
     if (!hr_clock_rate_valid(rate) || rate == m_clockRate) return;
     m_clockRate = rate;
+    m_clockRateStaged = true;
     m_rack.rate = rate; // every GUI save writes m_rack: keep it in step with the ctl's store
     emit clockChanged();
     if (m_demo) return; // offscreen render: update memory only, never the session
@@ -625,6 +705,7 @@ void RackModel::setClockQuantum(int quantum)
     if (m_chainBusy) return;
     if (!hr_clock_quantum_valid(quantum) || quantum == m_clockQuantum) return;
     m_clockQuantum = quantum;
+    m_clockQuantumStaged = true;
     m_rack.quantum = quantum; // see setClockRate
     emit clockChanged();
     if (m_demo) return;
@@ -716,7 +797,7 @@ void RackModel::openEditor(int slot)
 {
     if (slot < 0 || slot >= m_rack.count) return;
     const QString lbl = QString::fromLatin1(m_rack.slot[slot].label);
-    const QString prog = editorForLabel(m_rack.slot[slot].label);
+    const QString prog = editorForLabel(m_rack.slot[slot].label, m_rack.slot[slot].plugin);
     if (prog.isEmpty()) {
         setStatus(QStringLiteral("%1 has no dedicated window — use its controls here").arg(lbl));
         return;
@@ -726,7 +807,7 @@ void RackModel::openEditor(int slot)
         return;
     }
     if (lbl == QLatin1String("speechfit_stereo"))
-        setStatus(QStringLiteral("opened %1 (its edits rewrite the slot controls; apply restarts the chain)").arg(prog));
+        setStatus(QStringLiteral("opened %1 (its parameters publish live to the running plugin; its rack.conf slot copy takes effect on the next apply)").arg(prog));
     else
         setStatus(QStringLiteral("opened %1 (edits there go live through its shared file)").arg(prog));
 }
@@ -740,10 +821,20 @@ void RackModel::runCtl(const QString &action, const QString &busyText, bool stru
     setStatus(busyText);
     QProcess *p = new QProcess(this);
     m_ctlProc = p;
-    connect(p, &QProcess::errorOccurred, this, [this, p](QProcess::ProcessError) {
+    connect(p, &QProcess::errorOccurred, this, [this, p, action](QProcess::ProcessError) {
         if (m_ctlProc == p) m_ctlProc = nullptr;
         m_chainBusy = false;
         emit chainChanged();
+        if (action == QLatin1String("rate") || action == QLatin1String("buffer")) {
+            if (action == QLatin1String("rate"))
+                m_clockRateStaged = false;
+            else
+                m_clockQuantumStaged = false;
+            refreshState();
+            buildMaps();
+            emit slotsChanged();
+            emit clockChanged();
+        }
         setStatus(QStringLiteral("hururack-ctl is not available (install it with 'make install')"));
         p->deleteLater();
     });
@@ -773,6 +864,26 @@ void RackModel::finishCtl(QProcess *p, int rc, const QString &action)
         if (rc == 0) m_bypassed = true;
     } else if (action == QLatin1String("use")) {
         if (rc == 0) m_bypassed = false;
+    } else if (action == QLatin1String("rate")) {
+        if (rc == 0) {
+            m_clockRateStaged = false;
+        } else {
+            m_clockRateStaged = false;
+            refreshState();
+            buildMaps();
+            emit slotsChanged();
+            emit clockChanged();
+        }
+    } else if (action == QLatin1String("buffer")) {
+        if (rc == 0) {
+            m_clockQuantumStaged = false;
+        } else {
+            m_clockQuantumStaged = false;
+            refreshState();
+            buildMaps();
+            emit slotsChanged();
+            emit clockChanged();
+        }
     } else if (action == QLatin1String("reload") && rc != 0) {
         /* chain stays whatever it was; the status line tells the story */
     }
@@ -839,8 +950,24 @@ void RackModel::refreshChain()
         if (m_chainOn != on) { m_chainOn = on; emit chainChanged(); }
         if (m_bypassed != byp) { m_bypassed = byp; emit chainChanged(); }
         bool clockDirty = false;
-        if (rate >= 0 && m_clockRate != rate) { m_clockRate = rate; m_rack.rate = rate; clockDirty = true; }
-        if (quantum >= 0 && m_clockQuantum != quantum) { m_clockQuantum = quantum; m_rack.quantum = quantum; clockDirty = true; }
+        if (rate >= 0) {
+            if (m_clockRateStaged) {
+                if (rate == m_clockRate) m_clockRateStaged = false;
+            } else if (m_clockRate != rate) {
+                m_clockRate = rate;
+                m_rack.rate = rate;
+                clockDirty = true;
+            }
+        }
+        if (quantum >= 0) {
+            if (m_clockQuantumStaged) {
+                if (quantum == m_clockQuantum) m_clockQuantumStaged = false;
+            } else if (m_clockQuantum != quantum) {
+                m_clockQuantum = quantum;
+                m_rack.quantum = quantum;
+                clockDirty = true;
+            }
+        }
         if (m_clockLive != clockLive) { m_clockLive = clockLive; clockDirty = true; }
         if (clockDirty) emit clockChanged();
         bool devChanged = false;
@@ -861,6 +988,8 @@ void RackModel::demoSeed()
     memset(&m_rack, 0, sizeof(m_rack));
     m_clockRate = 48000;
     m_clockQuantum = 256;
+    m_clockRateStaged = false;
+    m_clockQuantumStaged = false;
     m_rack.rate = 48000;
     m_rack.quantum = 256;
     m_clockLive = true;

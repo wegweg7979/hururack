@@ -77,8 +77,10 @@ bash bin/gui-test           # Qt tests + offscreen window render
 - **Live edits vs restarts**: the filter graph is static in the PipeWire config,
   so `add`/`remove`/`move`/`set` rewrite `90-hururack-sink.conf` and restart
   PipeWire when the chain is installed (~2 s silence). Our own plugins keep
-  their presets in their own shared mmap files: editing in `hurusat-gui` or
-  `flexeq-gui` stays live and click-free, no rack restart. Generic LADSPA
+  their presets in their own shared mmap files: editing in `hurusat-gui`,
+  `flexeq-gui`, or `huruverb-gui` stays live and click-free, no rack restart;
+  `speechfit-gui` parameters publish live to the running plugin, while its
+  rack.conf slot copy takes effect on the next apply. Generic LADSPA
   controls only take effect on the next reload/restart. Routing (in/out of
   the rack) and the graph quantum are live — see the next section.
 
@@ -200,15 +202,17 @@ hururack-gui --status
   hurukey-gui / huruexciter-gui / hurumeter-gui / hurusampler-gui when that
   plugin is in the rack, or reports that a generic LADSPA has no dedicated
   window), `↑`/`↓` reorder, `remove`. A slot with its own editor window
-  shows no generic sliders at all — speechfit included: edit it in
-  speechfit-gui (its parameters publish live to the running plugin, and
-  the rack.conf copy it rewrites takes effect on the next apply). Only a
-  generic LADSPA slot keeps one slider per control, with log or integer
-  handling from the range hints and text readout. The window re-reads
-  rack.conf when another process writes it (`hururack set`, a hand edit),
-  so a save here never overwrites those edits with a stale copy; and a
-  running own-plugin's bypass button follows the flag its shared file
-  publishes, falling back to the stored value when the chain is off.
+  shows no generic sliders at all (when its editor binary is installed;
+  otherwise the generic sliders remain as the fallback) — speechfit
+  included: edit it in speechfit-gui (its parameters publish live to the
+  running plugin, and the rack.conf slot copy takes effect on the next
+  apply). Only a generic LADSPA slot keeps one slider per control, with
+  log or integer handling from the range hints and text readout. The
+  window re-reads rack.conf before editing and whenever it changes
+  underneath (`hururack set`, a hand edit), merging external edits at the
+  next edit; and a running own-plugin's bypass button shows the flag its
+  shared file publishes, falling back to the stored value when the plugin
+  is stopped.
 - **Footer**: `in:`/`out:` device pickers (lists from `hururack-ctl
   sources|sinks`, refresh button; selecting one runs `hururack-ctl
   input|output <name>`, which restarts the chain), `chain: on/off` button
@@ -265,9 +269,14 @@ hururack-gui --status
   `linking s0:… -> s1:… -> s2:… -> s3:…` links, no unexpected host errors.
 - `bin/gui-test`: model tests (catalog + add, per-slot bypass as a button
   rather than a slider — incl. speechfit's control 18, generic control edit
-  written to state, reorder/remove, demo does not write state,
-  chain toggle + dirty/apply against a fake `hururack-ctl`), QML wiring
-  (controls present, clicking remove drops a slot, clicking a slot's
+  written to state, `externalStateEditSurvivesSave` (watcher reload and
+  refresh-on-edit), `externalClockEditSurvivesSave` (no clock restamp over an
+  external edit), `pendingTickSurvivesOwnSave` (throttled tick survives the
+  watcher event of its own save), `liveBypassFlagWins` (stored value vs live
+  bypass cache, seqlock rejection), reorder/remove, demo does not write
+  state, chain toggle + dirty/apply against a fake `hururack-ctl`, clock
+  profile), QML wiring (controls present incl. amp's hidden bypass button and
+  demo's live-cache defaults, clicking remove drops a slot, clicking a slot's
   bypass button toggles its Bypass control), offscreen render.
 
 ## Limits (v1)
@@ -281,8 +290,9 @@ hururack-gui --status
   sound (CPU cost only — playback streams are not routed through it).
 - Controls of third-party plugins are stored in `rack.conf` and emitted into
   the config; only plugins with their own shared-mmap bridge (hurusat,
-  flexeq, huruverb) are live without restart. speechfit edits rewrite the
-  slot's controls and take effect on the next apply.
+  flexeq, huruverb) are live without restart. speechfit parameters edited in
+  speechfit-gui publish live to the running plugin, while its rack.conf slot
+  copy takes effect on the next apply.
 
 ## Installing / uninstalling
 
