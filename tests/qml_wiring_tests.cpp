@@ -4,8 +4,10 @@
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQmlExpression>
+#include <QColor>
 #include <QQuickItem>
 #include <QQuickWindow>
+#include <cmath>
 #include <QTemporaryDir>
 
 #include "rackmodel.h"
@@ -29,6 +31,7 @@ private slots:
     void rackControlsPresent();
     void removeButtonDropsSlot();
     void clockPickersPresent();
+    void pickerOptionsReadable();
     void slotBypassButtonToggles();
 };
 
@@ -167,6 +170,95 @@ void QmlWiringTests::clockPickersPresent()
     QCOMPARE(buffer->property("currentIndex").toInt(), 2);
     QCOMPARE(rate->property("currentText").toString(), QStringLiteral("48000 Hz"));
     QCOMPARE(buffer->property("currentText").toString(), QStringLiteral("256 frames"));
+}
+
+void QmlWiringTests::pickerOptionsReadable()
+{
+    QTemporaryDir tmp;
+    qputenv("XDG_CONFIG_HOME", (tmp.path() + "/config").toUtf8());
+    qputenv("XDG_RUNTIME_DIR", tmp.path().toUtf8());
+    qputenv("HURURACK_RACK", (tmp.path() + "/config/hururack/rack.conf").toUtf8());
+
+    RackModel rack;
+    rack.demoSeed();
+    Theme theme(QStringLiteral("/nonexistent"));
+    QQmlApplicationEngine engine;
+    QQuickWindow *window = loadWindow(rack, theme, engine);
+    QVERIFY2(window, "Main.qml failed to load");
+    QQuickItem *root = window->contentItem();
+
+    // WCAG relative luminance and contrast ratio (what "readable" means).
+    auto relLum = [](const QColor &c) {
+        auto channel = [](double v) {
+            v = qBound(0.0, v, 1.0);
+            return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * channel(c.redF()) + 0.7152 * channel(c.greenF())
+               + 0.0722 * channel(c.blueF());
+    };
+    auto contrast = [&relLum](const QColor &a, const QColor &b) {
+        double la = relLum(a), lb = relLum(b);
+        if (la < lb) std::swap(la, lb);
+        return (la + 0.05) / (lb + 0.05);
+    };
+    const QColor bg(theme.darkBackground());
+    QVERIFY(bg.isValid());
+
+    auto findOption = [&](QObject *popup, const QString &optName) -> QQuickItem * {
+        QQuickItem *opt = findByName(root, optName);
+        if (!opt) {
+            auto *popupItem = popup->property("contentItem").value<QQuickItem *>();
+            if (popupItem) opt = findByName(popupItem, optName);
+        }
+        return opt;
+    };
+    for (const char *name : {"addPicker", "inputPicker", "outputPicker", "ratePicker", "bufferPicker"}) {
+        QQuickItem *picker = findByName(root, QString::fromLatin1(name));
+        QVERIFY2(picker, name);
+        const int count = picker->property("count").toInt();
+        QVERIFY2(count > 0, name);
+        QObject *popup = picker->property("popup").value<QObject *>();
+        QVERIFY2(popup, name);
+        QVERIFY(QMetaObject::invokeMethod(popup, "open"));
+        QTest::qWait(180);
+        // Check the highlighted first row and a normal (unhighlighted) row
+        // where the model has one: both must read against their own row
+        // background (accent for the highlighted row, the popup otherwise).
+        for (int i = 0; i < (count > 1 ? 2 : 1); ++i) {
+            const QString optName = QStringLiteral("%1Option%2")
+                                        .arg(QString::fromLatin1(name)).arg(i);
+            QQuickItem *opt = findOption(popup, optName);
+            QVERIFY2(opt, qPrintable(QStringLiteral("%1 not found").arg(optName)));
+            QQuickItem *textItem = opt->property("contentItem").value<QQuickItem *>();
+            QVERIFY2(textItem, qPrintable(optName + QStringLiteral(" has no text item")));
+            const QColor textColor(textItem->property("color").toString());
+            QVERIFY2(textColor.isValid(), qPrintable(optName + QStringLiteral(" text color invalid")));
+            QColor rowBg;
+            auto *bgItem = opt->property("background").value<QQuickItem *>();
+            if (bgItem) rowBg = QColor(bgItem->property("color").toString());
+            if (!rowBg.isValid() || rowBg.alpha() == 0) rowBg = bg; // transparent row = popup bg
+            const double ratio = contrast(textColor, rowBg);
+            QVERIFY2(ratio >= 4.5,
+                     qPrintable(QStringLiteral("%1 text %2 on %3 has contrast %4 < 4.5")
+                                    .arg(optName, textColor.name(), rowBg.name())
+                                    .arg(ratio)));
+        }
+        QVERIFY(QMetaObject::invokeMethod(popup, "close"));
+        QTest::qWait(120);
+    }
+
+    // The custom delegate must still activate the selection on click.
+    QQuickItem *add = findByName(root, "addPicker");
+    QVERIFY(add && add->property("count").toInt() >= 2);
+    QObject *addPopup = add->property("popup").value<QObject *>();
+    QVERIFY(QMetaObject::invokeMethod(addPopup, "open"));
+    QTest::qWait(180);
+    QQuickItem *second = findOption(addPopup, "addPickerOption1");
+    QVERIFY2(second, "add picker option 1 not found");
+    const QPointF center = second->mapToScene(QPointF(second->width() / 2, second->height() / 2));
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center.toPoint());
+    QTest::qWait(200);
+    QCOMPARE(add->property("currentIndex").toInt(), 1);
 }
 
 void QmlWiringTests::slotBypassButtonToggles()

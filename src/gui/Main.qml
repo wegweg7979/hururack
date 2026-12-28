@@ -28,6 +28,35 @@ ApplicationWindow {
     readonly property var bufferRaws: [0, 128, 256, 512, 1024, 2048]
     readonly property var bufferLabels: ["auto", "128 frames", "256 frames", "512 frames", "1024 frames", "2048 frames"]
 
+    // Dropdown option row: the style's default delegate paints dark text on
+    // our dark popup background. Explicit theme colors keep options readable
+    // (light text on dark, accent highlight with dark text) in every picker.
+    component PickerDelegate: ItemDelegate {
+        id: pickerRow
+        property var control: null
+        width: ListView.view ? ListView.view.width : implicitWidth
+        height: 26
+        text: pickerRow.control ? pickerRow.control.textAt(index) : ""
+        highlighted: pickerRow.control ? pickerRow.control.highlightedIndex === index : false
+        objectName: pickerRow.control ? pickerRow.control.objectName + "Option" + index : ""
+        font.family: theme.fontFamily
+        font.pixelSize: 12
+        contentItem: Text {
+            leftPadding: 8
+            rightPadding: 8
+            text: pickerRow.text
+            font: pickerRow.font
+            color: pickerRow.highlighted ? theme.darkBackground : theme.brightForeground
+            elide: Text.ElideRight
+            verticalAlignment: Text.AlignVCenter
+        }
+        background: Rectangle {
+            radius: 2
+            color: pickerRow.highlighted ? theme.accent
+                   : pickerRow.hovered ? theme.lighterBackground : "transparent"
+        }
+    }
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
@@ -91,6 +120,7 @@ ApplicationWindow {
                     Layout.preferredHeight: 28
                     model: rack.available
                     textRole: "label"
+                    delegate: PickerDelegate { control: addPicker }
                     font.family: theme.fontFamily
                     font.pixelSize: 12
                     background: Rectangle {
@@ -403,6 +433,7 @@ ApplicationWindow {
                         objectName: "inputPicker"
                         Layout.preferredWidth: 250
                         model: rack.inputLabels
+                        delegate: PickerDelegate { control: inputPicker }
                         // The widget writes currentIndex itself on activation,
                         // which kills a plain `currentIndex:` binding — then a
                         // failed switch (or a change made from the CLI) could
@@ -456,6 +487,7 @@ ApplicationWindow {
                         objectName: "outputPicker"
                         Layout.preferredWidth: 250
                         model: rack.outputLabels
+                        delegate: PickerDelegate { control: outputPicker }
                         Binding {
                             target: outputPicker
                             property: "currentIndex"
@@ -521,6 +553,7 @@ ApplicationWindow {
                         objectName: "ratePicker"
                         Layout.preferredWidth: 118
                         model: win.clockRateLabels
+                        delegate: PickerDelegate { control: ratePicker }
                         Binding {
                             target: ratePicker
                             property: "currentIndex"
@@ -569,6 +602,7 @@ ApplicationWindow {
                         objectName: "bufferPicker"
                         Layout.preferredWidth: 118
                         model: win.bufferLabels
+                        delegate: PickerDelegate { control: bufferPicker }
                         Binding {
                             target: bufferPicker
                             property: "currentIndex"
