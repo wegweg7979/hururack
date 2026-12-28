@@ -13,17 +13,43 @@
  * interpolated into. Writes s with JSON-style escapes (no surrounding quotes). */
 static void fprint_escaped_n(FILE *out, const char *s, size_t n)
 {
-    for (const unsigned char *p = (const unsigned char *)s; n-- > 0 && *p; ++p) {
-        switch (*p) {
-        case '"':  fputs("\\\"", out); break;
-        case '\\': fputs("\\\\", out); break;
-        case '\n': fputs("\\n", out); break;
-        case '\r': fputs("\\r", out); break;
-        case '\t': fputs("\\t", out); break;
-        default:
-            if (*p < 0x20) fprintf(out, "\\u%04x", *p);
-            else fputc(*p, out);
+    const unsigned char *p = (const unsigned char *)s;
+    size_t i = 0;
+    while (i < n && p[i]) {
+        const unsigned char c = p[i];
+        switch (c) {
+        case '"':  fputs("\\\"", out); ++i; continue;
+        case '\\': fputs("\\\\", out); ++i; continue;
+        case '\n': fputs("\\n", out); ++i; continue;
+        case '\r': fputs("\\r", out); ++i; continue;
+        case '\t': fputs("\\t", out); ++i; continue;
+        default: break;
         }
+        if (c < 0x20) { fprintf(out, "\\u%04x", c); ++i; continue; }
+        if (c < 0x80) { fputc(c, out); ++i; continue; }
+        /* SPA's JSON parser wants valid UTF-8: pass well-formed sequences
+         * through and replace malformed bytes with U+FFFD. */
+        size_t len = 0;
+        if (c >= 0xC2 && c <= 0xDF) len = 2;
+        else if (c >= 0xE0 && c <= 0xEF) len = 3;
+        else if (c >= 0xF0 && c <= 0xF4) len = 4;
+        int ok = len > 0 && i + len <= n;
+        if (ok) {
+            for (size_t k = 1; k < len; ++k) {
+                const unsigned char cc = p[i + k];
+                if ((cc & 0xC0) != 0x80) { ok = 0; break; }
+                if (k == 1) {
+                    if (c == 0xE0 && cc < 0xA0) ok = 0;
+                    else if (c == 0xED && cc >= 0xA0) ok = 0;
+                    else if (c == 0xF0 && cc < 0x90) ok = 0;
+                    else if (c == 0xF4 && cc >= 0x90) ok = 0;
+                    if (!ok) break;
+                }
+            }
+        }
+        if (!ok) { fputs("\\ufffd", out); ++i; continue; }
+        fwrite(p + i, 1, len, out);
+        i += len;
     }
 }
 
@@ -151,7 +177,7 @@ int hr_emit_conf_ex(FILE *out, const HrRack *r, const char *target,
         fprintf(out, "%s%s", i ? " -> " : " ", r->slot[i].label);
     fprintf(out, ")\n");
     const int lat = hr_latency_frames();
-    const int fs = r->rate > 0 ? r->rate : hr_default_fs(); /* a forced graph rate sizes the latency fraction */
+    const int fs = hr_rack_fs(r); /* a forced graph rate sizes the latency fraction and SR-scaled defaults */
     if (lat > 0)
         fprintf(out, "# node latency request: %d/%d frames (~%.1f ms; $HURURACK_LATENCY)\n\n",
                 lat, fs, lat * 1000.0 / fs);

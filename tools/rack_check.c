@@ -9,6 +9,7 @@
 #include "hururack_emit.h"
 #include "hururack_scan.h"
 #include "hururack_state.h"
+#include "ladspa_min.h"
 
 static int fails, checks;
 static void check(int cond, const char *what)
@@ -47,6 +48,31 @@ static void check_clock_profile(void)
           "hr_rack_set_clock stores auto/auto");
 }
 
+/* DEFAULT_LOW/DEFAULT_HIGH are fractions of a bounded range; without both
+ * bounds the computed fraction would be meaningless, so they fall back to
+ * the descriptor default (or 1.0), like DEFAULT_MIDDLE already did. */
+static void check_ctrl_defaults(void)
+{
+    HrCtrl c;
+    memset(&c, 0, sizeof(c));
+    c.lo = 0.0f; c.hi = 1.0f; c.def = 0.3f;
+    c.hint = LADSPA_HINT_BOUNDED_BELOW | LADSPA_HINT_BOUNDED_ABOVE
+             | LADSPA_HINT_DEFAULT_LOW;
+    check(fabsf(hr_ctrl_default(&c, 48000) - 0.25f) < 1e-6f,
+          "DEFAULT_LOW with both bounds is 25% of the range");
+    c.hint = LADSPA_HINT_BOUNDED_BELOW | LADSPA_HINT_DEFAULT_LOW;
+    check(fabsf(hr_ctrl_default(&c, 48000) - 0.3f) < 1e-6f,
+          "DEFAULT_LOW without an upper bound falls back to the descriptor default");
+    c.hint = LADSPA_HINT_BOUNDED_BELOW | LADSPA_HINT_BOUNDED_ABOVE
+             | LADSPA_HINT_DEFAULT_HIGH;
+    check(fabsf(hr_ctrl_default(&c, 48000) - 0.75f) < 1e-6f,
+          "DEFAULT_HIGH with both bounds is 75% of the range");
+    c.hint = LADSPA_HINT_BOUNDED_ABOVE | LADSPA_HINT_DEFAULT_HIGH;
+    c.def = 0.0f;
+    check(fabsf(hr_ctrl_default(&c, 48000) - 1.0f) < 1e-6f,
+          "DEFAULT_HIGH without a lower bound falls back to 1.0 when no default is set");
+}
+
 static long slurp(FILE *f, char *buf, size_t n)
 {
     fflush(f);
@@ -67,6 +93,7 @@ static void reset_file(FILE *f)
 int main(void)
 {
     check_clock_profile();
+    check_ctrl_defaults();
     HrCatalog cat;
     char err[256] = "";
     check(hr_scan_catalog(&cat, err, sizeof(err)) == 0 && cat.count > 0,
@@ -195,6 +222,31 @@ int main(void)
           "hand-edited non-preset clock values are ignored (no clamped-in rate)");
     check(hr_rack_load(&hc) == 0 && hc.count == 1,
           "clock lines do not disturb the slots");
+
+    /* '#' starts a comment only outside a quoted plugin path */
+    {
+        FILE *qf = fopen(path, "w");
+        fprintf(qf, "slot = hashy \"/tmp/no#such/plugin.so\" # trailing comment\n"
+                    "control = 0 0.5 # inline comment\n");
+        fclose(qf);
+        HrRack hq;
+        check(hr_rack_load(&hq) == 0 && hq.count == 1 &&
+              !strcmp(hq.slot[0].plugin, "/tmp/no#such/plugin.so") &&
+              hq.slot[0].n_ctrl == 1 && fabsf(hq.slot[0].ctrl_val[0] - 0.5f) < 1e-6f,
+              "a '#' inside a quoted plugin path is kept; real comments are still stripped");
+    }
+
+    /* more slots than the rack can hold is an error, never a silent truncation */
+    {
+        FILE *tf = fopen(path, "w");
+        for (int i = 0; i <= HR_MAX_SLOTS; ++i)
+            fprintf(tf, "slot = s%d \"/tmp/p.so\"\n", i);
+        fclose(tf);
+        HrRack ht;
+        check(hr_rack_load(&ht) != 0,
+              "a state file with more than HR_MAX_SLOTS slots fails to load instead of truncating");
+    }
+
     hr_rack_save(&hc); /* restore a clean state for the emitter checks below */
     char tmpname[600];
     snprintf(tmpname, sizeof(tmpname), "%s.tmp%ld", path, (long)getpid());
@@ -431,6 +483,25 @@ int main(void)
         check(hr_emit_conf(f, &fr, "hw.sink", err, sizeof(err)) == 0 &&
               (slurp(f, out, 65536), strstr(out, "node.passive") == NULL),
               "generator flag (no _synth label) makes the chain non-passive");
+
+        /* UTF-8 port names: valid sequences pass through, bad bytes become U+FFFD */
+        HrPlugin fu;
+        check(hr_load_label(fix, "fixture_utf8", &fu, err, sizeof(err)) == 0 &&
+              !strcmp(fu.in_names[0], "In \xC3\xA9") &&
+              (unsigned char)fu.in_names[1][3] == 0xFF,
+              "fixture UTF-8 plugin loads its raw port names");
+        HrRack fur;
+        memset(&fur, 0, sizeof(fur));
+        fur.count = 1;
+        snprintf(fur.slot[0].plugin, sizeof(fur.slot[0].plugin), "%s", fix);
+        snprintf(fur.slot[0].label, sizeof(fur.slot[0].label), "fixture_utf8");
+        reset_file(f);
+        check(hr_emit_conf(f, &fur, "hw.sink", err, sizeof(err)) == 0 &&
+              (slurp(f, out, 65536),
+               strstr(out, "In \xC3\xA9") != NULL &&
+               strstr(out, "In \\ufffd") != NULL &&
+               strstr(out, "In \\xff") == NULL),
+              "emitter passes valid UTF-8 and replaces malformed bytes with U+FFFD");
     }
 
     fclose(f);

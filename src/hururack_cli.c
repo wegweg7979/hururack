@@ -150,11 +150,12 @@ static int cmd_describe(const HrRack *r, int n)
         fprintf(stderr, "hururack: %s\n", err);
         return 1;
     }
+    const int fs = hr_rack_fs(r);
     printf("slot %d  %s  %s  (%s)\n", n, p.label, p.name, p.plugin);
     for (int c = 0; c < p.n_ctrl; ++c) {
         float lo, hi;
-        float v = ctrl_value(s, &p.ctrl[c], c, hr_default_fs());
-        hr_ctrl_range(&p.ctrl[c], hr_default_fs(), v, &lo, &hi);
+        float v = ctrl_value(s, &p.ctrl[c], c, fs);
+        hr_ctrl_range(&p.ctrl[c], fs, v, &lo, &hi);
         printf("  %2d  %-28s  %g..%g  %g%s%s\n", c, p.ctrl[c].name,
                (double)lo, (double)hi, (double)v,
                hr_ctrl_is_log(&p.ctrl[c]) ? "  log" : "",
@@ -166,20 +167,28 @@ static int cmd_describe(const HrRack *r, int n)
 static int cmd_init(HrRack *r)
 {
     char path[HR_PATH_LEN];
-    hr_rack_path(path, sizeof(path));
+    if (hr_rack_path(path, sizeof(path)) != 0) {
+        fprintf(stderr, "hururack: cannot resolve the rack state path\n");
+        return 1;
+    }
     FILE *f = fopen(path, "r");
     if (f) {
         fclose(f);
         printf("rack already exists: %s\n", path);
         return 0;
     }
+    if (errno != ENOENT) {
+        fprintf(stderr, "hururack: cannot read %s: %s\n", path, strerror(errno));
+        return 1;
+    }
+    const int fs = hr_rack_fs(r);
     HrCatalog cat;
     char err[256] = "";
     hr_scan_catalog(&cat, err, sizeof(err));
     static const char *want[] = { "hurusat_sat", "flexeq_eq" };
     for (int i = 0; i < 2; ++i) {
         int k = hr_catalog_find(&cat, want[i]);
-        if (k >= 0) hr_rack_add(r, &cat.item[k], hr_default_fs());
+        if (k >= 0) hr_rack_add(r, &cat.item[k], fs);
     }
     if (hr_rack_save(r) != 0) {
         fprintf(stderr, "hururack: could not write %s\n", path);
@@ -389,7 +398,7 @@ int main(int argc, char **argv)
                 return 2;
             }
         }
-        return cmd_add(&r, label, plugin, hr_default_fs(), generator);
+        return cmd_add(&r, label, plugin, hr_rack_fs(&r), generator);
     }
     if (!strcmp(cmd, "remove")) {
         int n;
@@ -430,7 +439,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "hururack: set needs a slot number\n");
             return 2;
         }
-        return cmd_set(&r, n, argv + 3, argc - 3, hr_default_fs());
+        return cmd_set(&r, n, argv + 3, argc - 3, hr_rack_fs(&r));
     }
     fprintf(stderr, "hururack: unknown command '%s'\n", cmd);
     usage(stderr);

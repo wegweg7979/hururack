@@ -239,7 +239,7 @@ ApplicationWindow {
                             onClicked: {
                                 if (slotCard.slotData.bypassIndex >= 0)
                                     rack.setSlotBypass(slotCard.slotIndex,
-                                                       !(slotCard.slotData.bypassed === true))
+                                                       !(parent.shownBypassed === true))
                             }
                         }
                     }

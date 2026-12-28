@@ -27,6 +27,9 @@ typedef struct {
 } HrRack;
 
 int  hr_rack_path(char *buf, size_t n);
+/* Sample rate for SAMPLE_RATE-hinted controls: the rack's forced graph rate
+ * when one is stored, else hr_default_fs() ($HURURACK_FS or 48000). */
+int  hr_rack_fs(const HrRack *r);
 /* Load the state file; a missing file loads as an empty rack (returns 0). */
 int  hr_rack_load(HrRack *r);
 int  hr_rack_save(const HrRack *r);

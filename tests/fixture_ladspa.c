@@ -59,7 +59,25 @@ static const LADSPA_Descriptor desc = {
     inst, conn, NULL, runx, NULL, NULL, NULL, clean,
 };
 
+/* Port names for the UTF-8 escaping checks: one valid multi-byte sequence
+ * and one malformed byte, which the emitter must pass through / replace. */
+static const char *names_utf8[] = {
+    "Gain",
+    "In \xC3\xA9",      /* valid UTF-8 (é) passes through verbatim */
+    "Out L",
+    "In \xFF",          /* malformed byte becomes U+FFFD */
+    "Out R",
+};
+
+static const LADSPA_Descriptor desc_utf8 = {
+    9998, "fixture_utf8", 0, "Fixture UTF8", "hururack tests", "none",
+    5, descs, (const char **)names_utf8, hints, NULL,
+    inst, conn, NULL, runx, NULL, NULL, NULL, clean,
+};
+
 const LADSPA_Descriptor *ladspa_descriptor(unsigned long i)
 {
-    return i == 0 ? &desc : NULL;
+    if (i == 0) return &desc;
+    if (i == 1) return &desc_utf8;
+    return NULL;
 }

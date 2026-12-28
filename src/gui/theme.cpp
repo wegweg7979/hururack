@@ -42,8 +42,32 @@ Theme::Theme(const QString &currentDirectory, QObject *parent, const QString &hy
     m_debounce.setInterval(120);
     connect(&m_debounce, &QTimer::timeout, this, &Theme::reload);
 
+    // Omarchy replaces the theme directory's contents on a switch (files
+    // rewritten and re-symlinked), so both watcher signals debounce into a
+    // reload that re-arms the watcher.
+    connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, [this] { m_debounce.start(); });
+    connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] { m_debounce.start(); });
+
     // Rounding can change at runtime (a theme may set it) and lives behind
-    // `hyprctl`, so poll rather than watch a file.
+    // `hyprctl`, so poll rather than watch a file. Connect once here; a
+    // connect inside refreshRounding() would add a fresh lambda every poll
+    // (Qt::UniqueConnection does not dedupe functors).
+    connect(&m_roundingProc, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+            this, [this](int, QProcess::ExitStatus status) {
+                if (status != QProcess::NormalExit)
+                    return;
+                static const QRegularExpression intRe(
+                    QStringLiteral(R"re("int"\s*:\s*(-?\d+))re"));
+                const auto match = intRe.match(
+                    QString::fromUtf8(m_roundingProc.readAllStandardOutput()));
+                if (!match.hasMatch())
+                    return;
+                const int radius = std::max(0, match.captured(1).toInt());
+                if (radius == m_radius)
+                    return;
+                m_radius = radius;
+                emit changed();
+            });
     m_roundingPoll.setInterval(5000);
     connect(&m_roundingPoll, &QTimer::timeout, this, &Theme::refreshRounding);
     m_roundingPoll.start();
@@ -154,27 +178,16 @@ void Theme::reload()
 
 void Theme::refreshRounding()
 {
+    // Off Hyprland (no instance signature and the default binary) there is
+    // nothing to ask: skip the every-5-s failing fork.
+    if (m_hyprctl == QLatin1String("hyprctl")
+        && qEnvironmentVariableIsEmpty("HYPRLAND_INSTANCE_SIGNATURE"))
+        return;
     // Async on purpose: this runs every 5 s, and a synchronous
     // waitForFinished() here would freeze the UI thread whenever
     // hyprctl is slow to answer.
     if (m_roundingProc.state() != QProcess::NotRunning)
         return;
-    connect(&m_roundingProc, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
-            this, [this](int, QProcess::ExitStatus status) {
-                if (status != QProcess::NormalExit)
-                    return;
-                static const QRegularExpression intRe(
-                    QStringLiteral(R"re("int"\s*:\s*(-?\d+))re"));
-                const auto match = intRe.match(
-                    QString::fromUtf8(m_roundingProc.readAllStandardOutput()));
-                if (!match.hasMatch())
-                    return;
-                const int radius = std::max(0, match.captured(1).toInt());
-                if (radius == m_radius)
-                    return;
-                m_radius = radius;
-                emit changed();
-            }, Qt::UniqueConnection);
     m_roundingProc.start(m_hyprctl, {QStringLiteral("-j"), QStringLiteral("getoption"),
                                      QStringLiteral("decoration:rounding")});
 }

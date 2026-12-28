@@ -92,8 +92,11 @@ static void finish(struct App *app, int rc)
     pw_main_loop_quit(app->loop);
 }
 
+#define MAX_PARAMS 4096
+
 static void add_param(struct App *app, const char *key, const char *val)
 {
+    if (app->n_params >= MAX_PARAMS) return;
     if (app->n_params == app->cap_params) {
         size_t cap = app->cap_params ? app->cap_params * 2 : 32;
         struct Param *p = realloc(app->params, cap * sizeof(*p));
@@ -426,6 +429,7 @@ int main(int argc, char *argv[])
     app.loop = pw_main_loop_new(NULL);
     if (!app.loop) {
         errmsg("cannot create main loop");
+        pw_deinit();
         return 1;
     }
     app.context = pw_context_new(pw_main_loop_get_loop(app.loop), NULL, 0);

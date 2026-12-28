@@ -61,6 +61,11 @@ static int cmp_entry(const void *a, const void *b)
     return strcmp(pa->plugin, pb->plugin);
 }
 
+static int cmp_name(const void *a, const void *b)
+{
+    return strcmp((const char *)a, (const char *)b);
+}
+
 /* Scan one .so, appending every stereo-capable label to the catalog. */
 static void scan_so(const char *path, HrCatalog *cat)
 {
@@ -68,7 +73,9 @@ static void scan_so(const char *path, HrCatalog *cat)
     if (!lib) return;
     HrDescFn fn = (HrDescFn)dlsym(lib, "ladspa_descriptor");
     if (!fn) { dlclose(lib); return; }
-    for (unsigned long i = 0; cat->count < HR_MAX_LABELS; ++i) {
+    /* Bounded: a malformed .so whose descriptor function never returns NULL
+     * must not hang the scanner. */
+    for (unsigned long i = 0; cat->count < HR_MAX_LABELS && i < 4096; ++i) {
         const LADSPA_Descriptor *d = fn(i);
         if (!d) break;
         HrPlugin tmp;
@@ -117,17 +124,11 @@ int hr_scan_catalog(HrCatalog *cat, char *err, size_t errn)
             const char *n = de->d_name;
             size_t l = strlen(n);
             if (l < 4 || strcmp(n + l - 3, ".so")) continue;
-            snprintf(names[nn++], sizeof(names[nn]), "%.500s/%.255s", dirs[di], n);
+            snprintf(names[nn], sizeof(names[0]), "%.500s/%.255s", dirs[di], n);
+            nn++;
         }
         closedir(dp);
-        for (int a = 0; a < nn; ++a)
-            for (int b = a + 1; b < nn; ++b)
-                if (strcmp(names[a], names[b]) > 0) {
-                    char t[1300];
-                    memcpy(t, names[a], sizeof(t));
-                    memcpy(names[a], names[b], sizeof(t));
-                    memcpy(names[b], t, sizeof(t));
-                }
+        qsort(names, (size_t)nn, sizeof(names[0]), cmp_name);
         for (int k = 0; k < nn; ++k) scan_so(names[k], cat);
     }
     qsort(cat->item, (size_t)cat->count, sizeof(cat->item[0]), cmp_entry);
@@ -153,7 +154,7 @@ int hr_load_label(const char *plugin, const char *label, HrPlugin *out,
         return -1;
     }
     int found = 0;
-    for (unsigned long i = 0;; ++i) {
+    for (unsigned long i = 0; i < 4096; ++i) {
         const LADSPA_Descriptor *d = fn(i);
         if (!d) break;
         if (d->Label && !strcmp(d->Label, label)) {
@@ -184,7 +185,6 @@ void hr_ctrl_bounds(const HrCtrl *c, int fs, float *lo, float *hi, float *def)
     *lo = scale ? c->lo * sr : c->lo;
     *hi = scale ? c->hi * sr : c->hi;
     *def = scale ? c->def * sr : c->def;
-    (void)def;
 }
 
 void hr_ctrl_range(const HrCtrl *c, int fs, float value, float *lo, float *hi)
@@ -212,7 +212,7 @@ float hr_ctrl_default(const HrCtrl *c, int fs)
     case LADSPA_HINT_DEFAULT_MINIMUM: return lo;
     case LADSPA_HINT_DEFAULT_MAXIMUM: return hi;
     case LADSPA_HINT_DEFAULT_LOW:
-        if (h & LADSPA_HINT_BOUNDED_BELOW) {
+        if ((h & LADSPA_HINT_BOUNDED_BELOW) && (h & LADSPA_HINT_BOUNDED_ABOVE)) {
             if ((h & LADSPA_HINT_LOGARITHMIC) && lo > 0.0f && hi > lo)
                 return (float)(lo * pow(hi / lo, 0.25));
             return lo + 0.25f * (hi - lo);
@@ -225,7 +225,7 @@ float hr_ctrl_default(const HrCtrl *c, int fs)
         }
         return def != 0.0f ? def : 1.0f;
     case LADSPA_HINT_DEFAULT_HIGH:
-        if (h & LADSPA_HINT_BOUNDED_ABOVE) {
+        if ((h & LADSPA_HINT_BOUNDED_BELOW) && (h & LADSPA_HINT_BOUNDED_ABOVE)) {
             if ((h & LADSPA_HINT_LOGARITHMIC) && lo > 0.0f && hi > lo)
                 return (float)(lo * pow(hi / lo, 0.75));
             return lo + 0.75f * (hi - lo);

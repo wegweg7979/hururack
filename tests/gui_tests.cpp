@@ -31,6 +31,8 @@ private slots:
     void chainToggleDryRun();
     void slotBypassLive();
     void clockProfile();
+    void statusTimeoutKeepsChainState();
+    void ctlTimeoutReportsAndClearsBusy();
 
 private:
     QTemporaryDir *m_tmp = nullptr;
@@ -44,6 +46,7 @@ void GuiTests::init()
     qputenv("HURURACK_RACK", (m_tmp->path() + "/config/hururack/rack.conf").toUtf8());
     qunsetenv("HURUSAT_SHARED");
     qunsetenv("FLEXEQ_SHARED");
+    qunsetenv("HURURACK_GUI_TIMEOUT_MS");
 }
 
 void GuiTests::cleanup()
@@ -107,6 +110,24 @@ struct PathGuard {
         qputenv("PATH", value);
     }
     ~PathGuard() { qputenv("PATH", old); }
+};
+
+// Temporarily set an env var, restoring its previous state on scope exit.
+struct EnvGuard {
+    QByteArray name;
+    QByteArray old;
+    bool had = false;
+    EnvGuard(const char *key, const QByteArray &value)
+        : name(key), had(qEnvironmentVariableIsSet(key))
+    {
+        old = qgetenv(key);
+        qputenv(key, value);
+    }
+    ~EnvGuard()
+    {
+        if (had) qputenv(name.constData(), old);
+        else qunsetenv(name.constData());
+    }
 };
 
 // Fake hururack-ctl for the chain/bypass paths: state is markers under
@@ -622,6 +643,119 @@ void GuiTests::clockProfile()
     QVERIFY(calls.contains(QStringLiteral("buffer 512")));
 
     qputenv("PATH", oldPath);
+}
+
+// A hung status probe is killed by the timeout; the kill must not flip the
+// chain off (finished()/CrashExit keeps the last known state) and the stuck
+// process must be released so later ctl calls still work.
+void GuiTests::statusTimeoutKeepsChainState()
+{
+    const QString bin = m_tmp->path() + "/bin-status-timeout";
+    QVERIFY(QDir().mkpath(bin));
+    const QString ctl = bin + "/hururack-ctl";
+    const QString countPath = m_tmp->path() + "/status.count";
+    QFile s(ctl);
+    QVERIFY(s.open(QIODevice::WriteOnly));
+    const QByteArray cnt = countPath.toUtf8();
+    s.write("#!/bin/sh\n"
+            "case \"$1\" in\n"
+            "  status)\n"
+            "    n=0; [ -f \"" + cnt + "\" ] && n=$(cat \"" + cnt + "\")\n"
+            "    n=$((n + 1)); echo \"$n\" > \"" + cnt + "\"\n"
+            "    if [ \"$n\" = 1 ]; then\n"
+            "      echo chain_on=1; echo bypassed=0; echo input=system; echo target=dryrun.sink\n"
+            "    else\n"
+            "      exec sleep 30\n"
+            "    fi ;;\n"
+            "  sources|sinks) : ;;\n"
+            "  *) echo ok ;;\n"
+            "esac\n");
+    s.close();
+    s.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+
+    const QByteArray oldPath = qgetenv("PATH");
+    PathGuard pathGuard((bin + ":" + QString::fromLocal8Bit(oldPath)).toUtf8());
+    EnvGuard timeoutGuard("HURURACK_GUI_TIMEOUT_MS", "200");
+    auto statusCount = [&countPath] {
+        QFile f(countPath);
+        if (!f.open(QIODevice::ReadOnly)) return 0;
+        return f.readAll().trimmed().toInt();
+    };
+
+    RackModel rack;
+    QTRY_VERIFY_WITH_TIMEOUT(rack.chainOn() && !rack.chainBusy(), 3000);
+
+    // A quick ctl action schedules refreshChain() 1.2 s later; that status
+    // probe hangs and is killed by the timeout.
+    rack.toggleBypass();
+    QTRY_VERIFY_WITH_TIMEOUT(rack.bypassed() && !rack.chainBusy(), 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(statusCount() >= 2, 5000);
+    QTest::qWait(600); // > 200 ms timeout: the hung probe has been killed
+    QVERIFY2(rack.chainOn(), "a killed/timed-out status probe must not mark the chain off");
+    QVERIFY2(rack.bypassed(), "a killed/timed-out status probe must keep the last routing state");
+    QVERIFY(!rack.chainBusy());
+
+    // The stuck process was released: the next ctl action still works.
+    rack.toggleBypass();
+    QTRY_VERIFY_WITH_TIMEOUT(!rack.bypassed() && !rack.chainBusy(), 3000);
+}
+
+// A hung runCtl action (reload) is killed by the timeout: busy clears, the
+// status says "timed out" (not "not available"), the chain state is kept and
+// a queued apply is dropped instead of leaking into the next action.
+void GuiTests::ctlTimeoutReportsAndClearsBusy()
+{
+    const QString bin = m_tmp->path() + "/bin-ctl-timeout";
+    QVERIFY(QDir().mkpath(bin));
+    const QString ctl = bin + "/hururack-ctl";
+    const QString logPath = m_tmp->path() + "/ctl.log";
+    QFile s(ctl);
+    QVERIFY(s.open(QIODevice::WriteOnly));
+    s.write("#!/bin/sh\n"
+            "echo \"$*\" >> \"" + logPath.toUtf8() + "\"\n"
+            "case \"$1\" in\n"
+            "  status) echo chain_on=1; echo bypassed=0; echo input=system; echo target=dryrun.sink ;;\n"
+            "  reload) exec sleep 30 ;;\n"
+            "  sources|sinks) : ;;\n"
+            "  *) echo ok ;;\n"
+            "esac\n");
+    s.close();
+    s.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+
+    const QByteArray oldPath = qgetenv("PATH");
+    PathGuard pathGuard((bin + ":" + QString::fromLocal8Bit(oldPath)).toUtf8());
+    EnvGuard timeoutGuard("HURURACK_GUI_TIMEOUT_MS", "200");
+    auto reloadCount = [&logPath] {
+        QFile f(logPath);
+        if (!f.open(QIODevice::ReadOnly)) return 0;
+        int n = 0;
+        for (const QByteArray &line : f.readAll().split('\n'))
+            if (line.trimmed() == "reload") ++n;
+        return n;
+    };
+
+    RackModel rack;
+    QTRY_VERIFY_WITH_TIMEOUT(rack.chainOn() && !rack.chainBusy(), 3000);
+
+    rack.apply();
+    QTRY_VERIFY_WITH_TIMEOUT(rack.chainBusy(), 3000);
+    rack.apply(); // while busy: queued for when the running action finishes
+    QVERIFY(rack.status().contains(QStringLiteral("queued")));
+
+    QTRY_VERIFY_WITH_TIMEOUT(!rack.chainBusy(), 3000);
+    QVERIFY2(rack.status().contains(QStringLiteral("timed out")),
+             qPrintable(QStringLiteral("timeout should be reported (got: %1)").arg(rack.status())));
+    QVERIFY2(!rack.status().contains(QStringLiteral("not available")),
+             "a timeout must not claim hururack-ctl is missing");
+    QVERIFY(rack.chainOn());
+    QCOMPARE(reloadCount(), 1);
+
+    // The queued apply must be dropped: a later successful action must not
+    // trigger a surprise reload.
+    rack.toggleBypass();
+    QTRY_VERIFY_WITH_TIMEOUT(rack.bypassed() && !rack.chainBusy(), 3000);
+    QTest::qWait(300);
+    QCOMPARE(reloadCount(), 1);
 }
 
 QTEST_MAIN(GuiTests)

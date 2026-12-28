@@ -146,6 +146,7 @@ RESTART_UNITS="pipewire.service pipewire-pulse.service wireplumber.service"
 RESTART_GAP_MS=2100
 
 wait_for_restart_slot() {
+    [ "$DRYRUN" = 1 ] && return 0
     mkdir -p "$STATE_DIR"
     local stamp="$STATE_DIR/restart.stamp" now last gap need
     now=$(date +%s%N)
@@ -188,7 +189,7 @@ hw_sink_name() {
         return 0
     fi
     local n
-    n=$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\(.*\)"/\1/p')
+    n=$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\([^"]*\)".*/\1/p')
     case "$n" in rack*|hururack*) n="" ;; esac
     if [ -z "$n" ]; then
         n=$(pactl list short sinks 2>/dev/null | awk '$2 !~ /^(rack|hururack)/ {print $2; exit}')
@@ -403,7 +404,7 @@ move_inputs_to() {
 
 default_sink_name() {
     wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null \
-        | sed -n 's/.*node\.name = "\(.*\)"/\1/p'
+        | sed -n 's/.*node\.name = "\([^"]*\)".*/\1/p'
 }
 
 # PipeWire global object id for wpctl (NOT the pactl list index: they are
@@ -472,7 +473,7 @@ bypass_cmd() {
         echo "chain is not installed; audio already goes straight to the hardware sink"
         return 0
     fi
-    local target id
+    local target id def
     if [ "$(cur_input)" != system ]; then
         mute_playback 1
         echo "bypassed: rack output muted (source mode, input $(cur_input); no restart)"
@@ -577,20 +578,11 @@ bypass_slot_cmd() {
     fi
     # Capture node name: system mode is rack.sink; source mode emits
     # rack.capture (read from the emitted config, not assumed).
+    # System mode captures on rack.sink; source mode emits the capture as
+    # rack.capture (hururack_emit.c). No need to re-emit the config to find it.
     local node=rack.sink
     if [ "$(cur_input)" != system ]; then
-        local in
-        in=$(cur_input)
-        node=$("$BIN" --emit-conf --input "$in" 2>/dev/null | awk '
-            /capture\.props = \{/ { incap = 1; next }
-            incap && /node\.name[ \t]*=/ {
-                if (match($0, /"[^"]*"/)) {
-                    print substr($0, RSTART + 1, RLENGTH - 2)
-                    exit
-                }
-            }
-            incap && /\}/ { incap = 0 }')
-        [ -n "$node" ] || die "could not determine the chain capture node name"
+        node=rack.capture
     fi
     if [ "$DRYRUN" = 1 ]; then
         echo "dry-run: pwset $node \"$key\" $val"
@@ -621,7 +613,7 @@ is_bypassed() {
         return
     fi
     local def
-    def=$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\(.*\)"/\1/p')
+    def=$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\([^"]*\)".*/\1/p')
     case "$def" in rack*|'') echo 0 ;; *) echo 1 ;; esac
 }
 
@@ -637,7 +629,7 @@ route_after_apply() {
         return
     fi
     local def
-    def=$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\(.*\)"/\1/p')
+    def=$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\([^"]*\)".*/\1/p')
     case "$def" in rack*) restore_default ;; esac
 }
 
@@ -671,6 +663,10 @@ while [ $# -gt 0 ]; do
         --no-restart) norestart=1; shift ;;
         --porcelain) porcelain=1; shift ;;
         --plugin) [ $# -ge 2 ] || die "--plugin needs a value"; args+=("--plugin" "$2"); shift 2 ;;
+        --) shift; while [ $# -gt 0 ]; do args+=("$1"); shift; done ;;
+        # Negative numeric values (-6, -2.0, -.5) are positional control
+        # values for `set`, never options.
+        -[0-9]*|-.[0-9]*) args+=("$1"); shift ;;
         -*) die "unknown option $1" ;;
         *) args+=("$1"); shift ;;
     esac
@@ -894,7 +890,7 @@ status)
         echo "rate=$rate_now"
         echo "quantum=$quantum_now"
         echo "clock_live=$clock_live"
-        echo "slots=$([ -x "$BIN" ] && $BIN --list 2>/dev/null | awk '$1 ~ /^[0-9]+$/ {n++} END {print n+0}')"
+        echo "slots=$([ -x "$BIN" ] && "$BIN" --list 2>/dev/null | awk '$1 ~ /^[0-9]+$/ {n++} END {print n+0}')"
         exit 0
     fi
     echo "binary:   $([ -x "$BIN" ] && echo "$BIN" || echo MISSING)"
@@ -908,8 +904,8 @@ status)
     echo "slots:    $([ -x "$BIN" ] && $BIN --list 2>/dev/null | tr '\n' ' ') "
     echo "others:   $(other_chains)"
     echo "nodes:    $(pactl list short sinks 2>/dev/null | awk '$2 ~ /^rack/ {printf "%s ", $2}')"
-    echo "default:  $(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\(.*\)"/\1/p')"
-    echo "routed:   $(case "$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\(.*\)"/\1/p')" in rack*) echo yes ;; *) echo no ;; esac)"
+    echo "default:  $(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\([^"]*\)".*/\1/p')"
+    echo "routed:   $(case "$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\([^"]*\)".*/\1/p')" in rack*) echo yes ;; *) echo no ;; esac)"
     echo "bypassed: $([ "$byp" = 1 ] && echo yes || echo no)"
     ;;
 *)

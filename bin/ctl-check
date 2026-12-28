@@ -148,6 +148,15 @@ expect 'restarting PipeWire' "$out" "set on a live chain restarts to apply"
 expect '0 = 0.5' "$(cat "$conf")" "set writes the control value into the config"
 out=$("$ctl" set 2 0 0 2>&1) || bad "set 0 failed: $out"
 expect '0 = 0' "$(cat "$conf")" "set back to 0 is written to the config"
+# Negative numeric values and '--' are positional control values, not options.
+out=$("$ctl" set 2 0 -0.5 2>&1) || bad "set with a negative value failed: $out"
+reject 'unknown option' "$out" "a negative control value is not parsed as an option"
+expect 'warning: -0.5 clamped to 0' "$out" "negative control value reaches the CLI and clamps"
+expect '0 = 0' "$(cat "$conf")" "the clamped negative value is written to the config"
+out=$("$ctl" set 2 0 -- 0.25 2>&1) || bad "set with -- failed: $out"
+expect '0 = 0.25' "$(cat "$conf")" "-- passes remaining positional values through"
+out=$("$ctl" set 2 0 0 2>&1) || bad "set back to 0 after negative/-- tests failed: $out"
+expect '0 = 0' "$(cat "$conf")" "set back to 0 after negative/-- tests is written to the config"
 
 # --- move + remove rewrite the chain ---
 out=$("$ctl" move 2 up 2>&1) || bad "move up failed: $out"

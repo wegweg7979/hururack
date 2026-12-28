@@ -41,7 +41,10 @@ class RackModel : public QObject
     Q_PROPERTY(QString status READ status WRITE setStatus NOTIFY statusChanged)
 
 public:
-    explicit RackModel(QObject *parent = nullptr);
+    // deferDevices: skip the startup `hururack-ctl sources|sinks` fetch (used
+    // by --status, which only needs the slot list, and by --demo, which seeds
+    // placeholder devices and must not touch the host session).
+    explicit RackModel(QObject *parent = nullptr, bool deferDevices = false);
     ~RackModel() override;
 
     QVariantList slotList() const { return m_slots; }
@@ -106,8 +109,11 @@ public:
     // Live-read a slot plugin's published bypass flag from its shared file
     // (the seven plugins with a shared `bypassed` int; speechfit publishes
     // through its meter file instead). Returns -1 when no live value is
-    // available, so the caller falls back to the rack.conf value.
-    int liveBypassed(const QString &label) const;
+    // available, so the caller falls back to the rack.conf value. When
+    // pluginPath is given, the .so basename must match the owned plugin too
+    // (a foreign LADSPA reusing one of our labels must not read our file).
+    int liveBypassed(const QString &label,
+                     const QString &pluginPath = QString()) const;
     // True when the slot's dedicated editor binary is actually installed.
     bool editorInstalled(const QString &editor) const;
     // (Re-)arm the rack.conf watcher after (re)loading state.
@@ -128,7 +134,7 @@ signals:
 private:
     void buildMaps();
     QVariantMap slotMap(int i) const;
-    void runCtl(const QString &action, const QString &busyText, bool structural,
+    void runCtl(const QString &action, const QString &busyText,
                 const QStringList &args = {});
     void finishCtl(QProcess *p, int rc, const QString &action);
     QByteArray stateHash() const;
@@ -142,7 +148,7 @@ private:
     void seedDemoDevices();
     void parseDevices(bool sources, const QString &out);
 
-    HrRack m_rack;
+    HrRack m_rack {};
     QVariantList m_slots;
     QVariantList m_available;
     bool m_demo = false;

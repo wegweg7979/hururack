@@ -347,7 +347,9 @@ hururack-gui --status
   their status line before applying.
 - Up to 16 slots in one graph with one requested quantum; per-slot latency
   is whatever each plugin reports/processes. SR-scaled control
-  defaults/bounds assume the graph rate from `$HURURACK_FS` (default
-  48000) — set it to your PipeWire graph rate (e.g. 44100/96000) before
-  adding slots with such controls.
+  defaults/bounds follow the rack's stored forced rate (`rate =` in
+  rack.conf, set by `hururack-ctl rate` / the window), and fall back to
+  `$HURURACK_FS` (default 48000) when the rate is auto — set it to your
+  PipeWire graph rate (e.g. 44100/96000) before adding slots with such
+  controls.
 - Rack replaces the per-app sinks; disable hurusat-ctl/flexeq-ctl chains first.

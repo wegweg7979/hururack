@@ -3,6 +3,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,6 +52,11 @@ int hr_rack_path(char *buf, size_t n)
     return snprintf(buf, n, "%s/.config/hururack/rack.conf", home) < (int)n ? 0 : -1;
 }
 
+int hr_rack_fs(const HrRack *r)
+{
+    return (r && r->rate > 0) ? r->rate : hr_default_fs();
+}
+
 static char *trim(char *s)
 {
     while (*s && isspace((unsigned char)*s)) s++;
@@ -81,9 +87,14 @@ int hr_rack_load(HrRack *r)
     if (!f) return errno == ENOENT ? 0 : -1; /* missing = empty; unreadable = error */
     char line[1024];
     int cur = -1;
+    int too_many = 0;
     while (fgets(line, sizeof(line), f)) {
-        char *h = strchr(line, '#');
-        if (h) *h = 0;
+        /* '#' starts a comment only outside a quoted plugin path. */
+        int in_quote = 0;
+        for (char *p = line; *p; ++p) {
+            if (*p == '"') in_quote = !in_quote;
+            else if (*p == '#' && !in_quote) { *p = 0; break; }
+        }
         char *s = trim(line);
         if (!*s) continue;
         char *eq = strchr(s, '=');
@@ -104,7 +115,7 @@ int hr_rack_load(HrRack *r)
                     r->quantum = (int)v;
             }
         } else if (!strcmp(key, "slot")) {
-            if (r->count >= HR_MAX_SLOTS) { cur = -1; continue; } /* keep reading: clock lines may follow */
+            if (r->count >= HR_MAX_SLOTS) { too_many = 1; cur = -1; continue; } /* keep reading: clock lines may follow */
             char label[HR_LABEL_LEN], plug[HR_PATH_LEN];
             char *sp = val;
             while (*sp && !isspace((unsigned char)*sp)) sp++;
@@ -145,7 +156,25 @@ int hr_rack_load(HrRack *r)
         }
     }
     fclose(f);
+    /* Never silently truncate a rack with more slots than we can hold:
+     * the next save would delete the extra slots for good. */
+    if (too_many) return -1;
     return 0;
+}
+
+static void fsync_parent_dir(const char *path)
+{
+    char dir[HR_PATH_LEN];
+    const int n = snprintf(dir, sizeof(dir), "%s", path);
+    if (n <= 0 || n >= (int)sizeof(dir)) return;
+    char *slash = strrchr(dir, '/');
+    if (!slash) return;
+    if (slash == dir) slash[1] = 0;
+    else *slash = 0;
+    const int dfd = open(dir, O_RDONLY);
+    if (dfd < 0) return;
+    (void)fsync(dfd);
+    close(dfd);
 }
 
 static int mkdir_parents(const char *path)
@@ -189,10 +218,15 @@ int hr_rack_save(const HrRack *r)
         for (int c = 0; c < s->n_ctrl; ++c)
             fprintf(f, "control = %d %.9g\n", s->ctrl_idx[c], (double)s->ctrl_val[c]);
     }
-    if (fclose(f) != 0 || rename(tmp, path) != 0) {
+    int werr = 0;
+    if (fflush(f) != 0) werr = 1;
+    else if (fsync(fileno(f)) != 0) werr = 1;
+    if (fclose(f) != 0) werr = 1;
+    if (werr || rename(tmp, path) != 0) {
         unlink(tmp);
         return -1;
     }
+    fsync_parent_dir(path);
     return 0;
 }
 

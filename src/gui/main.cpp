@@ -45,6 +45,7 @@ struct Options {
     bool help = false;
     bool version = false;
     bool unknown = false;
+    bool shotMissingValue = false;
 };
 
 Options parseOptions(int argc, char *argv[])
@@ -52,7 +53,10 @@ Options parseOptions(int argc, char *argv[])
     Options o;
     for (int i = 1; i < argc; ++i) {
         const QString a = QString::fromLocal8Bit(argv[i]);
-        if (a == QLatin1String("--shot") && i + 1 < argc) o.shotPath = QString::fromLocal8Bit(argv[++i]);
+        if (a == QLatin1String("--shot")) {
+            if (i + 1 < argc) o.shotPath = QString::fromLocal8Bit(argv[++i]);
+            else o.shotMissingValue = true;
+        }
         else if (a == QLatin1String("--demo")) o.demo = true;
         else if (a == QLatin1String("--status")) o.status = true;
         else if (a == QLatin1String("--help") || a == QLatin1String("-h")) o.help = true;
@@ -98,12 +102,13 @@ bool raiseRunningInstance(const QString &path)
 int main(int argc, char *argv[])
 {
     const Options options = parseOptions(argc, argv);
-    if (options.help || options.unknown) {
+    if (options.help || options.unknown || options.shotMissingValue) {
         QCoreApplication app(argc, argv);
-        if (options.unknown) QTextStream(stderr) << "hururack-gui: unknown argument\n";
+        if (options.shotMissingValue) QTextStream(stderr) << "hururack-gui: --shot needs a FILE\n";
+        else if (options.unknown) QTextStream(stderr) << "hururack-gui: unknown argument\n";
         QTextStream(stderr).flush();
         printUsage();
-        return options.unknown ? 2 : 0;
+        return (options.unknown || options.shotMissingValue) ? 2 : 0;
     }
     if (options.version) {
         QCoreApplication app(argc, argv);
@@ -112,7 +117,7 @@ int main(int argc, char *argv[])
     }
     if (options.status) {
         QCoreApplication app(argc, argv);
-        RackModel rack;
+        RackModel rack(nullptr, true); // slots only: no device fetch / ctl process
         QTextStream out(stdout);
         out << rack.slotCount() << " slots";
         for (const QVariant &v : rack.slotList()) {
@@ -156,7 +161,9 @@ int main(int argc, char *argv[])
     }
 
     Theme theme;
-    RackModel rack;
+    // Demo passes deferDevices so the constructor never asks the host session
+    // for devices or starts a ctl status process; demoSeed() fills placeholders.
+    RackModel rack(nullptr, options.demo);
     if (options.demo) rack.demoSeed();
 
     QQmlApplicationEngine engine;
