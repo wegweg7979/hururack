@@ -12,6 +12,16 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+int hr_label_is_generator(const char *label)
+{
+    if (!label || !*label) return 0;
+    const size_t n = strlen(label);
+    if (n > 6 && strcmp(label + n - 6, "_synth") == 0) return 1;
+    if (strcmp(label, "hurusampler") == 0) return 1;
+    if (strcmp(label, "autodrums") == 0) return 1;
+    return 0;
+}
+
 int hr_clock_rate_valid(int rate)
 {
     switch (rate) {
@@ -159,6 +169,13 @@ int hr_rack_load(HrRack *r)
     /* Never silently truncate a rack with more slots than we can hold:
      * the next save would delete the extra slots for good. */
     if (too_many) return -1;
+    /* Older state files (and hand edits) predate the generator flag: infer it
+     * from the label for plugins that make sound on their own, so adding
+     * autodrums/hurusampler without --generator does not leave a silent
+     * passive chain. An explicit generator = 1 line still wins (and is kept). */
+    for (int i = 0; i < r->count; ++i)
+        if (!r->slot[i].generator && hr_label_is_generator(r->slot[i].label))
+            r->slot[i].generator = 1;
     return 0;
 }
 
@@ -237,6 +254,7 @@ int hr_rack_add(HrRack *r, const HrPlugin *p, int fs)
     memset(s, 0, sizeof(*s));
     snprintf(s->label, sizeof(s->label), "%s", p->label);
     snprintf(s->plugin, sizeof(s->plugin), "%s", p->plugin);
+    s->generator = hr_label_is_generator(s->label);
     for (int c = 0; c < p->n_ctrl && c < HR_MAX_CTRL; ++c) {
         s->ctrl_idx[s->n_ctrl] = c;
         s->ctrl_val[s->n_ctrl] = hr_ctrl_default(&p->ctrl[c], fs);

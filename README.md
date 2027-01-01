@@ -47,8 +47,13 @@ bash bin/gui-test           # Qt tests + offscreen window render
   are the LADSPA control ordinals (what PipeWire numbers controls in
   `control = { N = v }`), not port indices. A `generator = 1` line under a
   slot marks a sound-producing plugin: the emitted chain then stays
-  non-passive so it runs with no input (set it with `add --generator`;
-  labels ending in `_synth` imply it for older state files).
+  non-passive so it runs with no input. Suite generators are marked
+  automatically on `add` and on state load even without the line:
+  labels ending in `_synth` (hurukey_synth) plus the two whose labels carry
+  no suffix — `autodrums` and `hurusampler`; use `add --generator` for any
+  other generator plugin. Without the flag a generator slot sits in a
+  passive chain, which PipeWire suspends while nothing feeds `rack.sink`, so
+  the instrument is silent until some other audio happens to play.
 - **Scanner** (`src/hururack_scan.c`): walks `~/.local/lib/ladspa`, `~/.ladspa`,
   `$LADSPA_PATH`, `/usr/local/lib/ladspa`, `/usr/lib64/ladspa`, `/usr/lib/ladspa`;
   `dlopen`s every `.so` and reads descriptors. Only labels with 2 audio inputs
@@ -221,7 +226,8 @@ hururack-gui --status
   `apply (restart)` with the value already stored if the live send fails),
   never a 0..1 slider; `edit` on every
   slot (starts hurusat-gui / flexeq-gui / speechfit-gui / huruverb-gui /
-  hurukey-gui / huruexciter-gui / hurumeter-gui / hurusampler-gui when that
+  hurukey-gui / huruexciter-gui / hurumeter-gui / hurusampler-gui /
+  autodrums-gui / huruecho-gui when that
   plugin is in the rack, or reports that a generic LADSPA has no dedicated
   window), `↑`/`↓` reorder, `remove`. A slot with its own editor window
   shows no generic sliders at all (when its editor binary is installed;

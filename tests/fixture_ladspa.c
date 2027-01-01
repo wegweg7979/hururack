@@ -75,9 +75,18 @@ static const LADSPA_Descriptor desc_utf8 = {
     inst, conn, NULL, runx, NULL, NULL, NULL, clean,
 };
 
+/* A generator-labelled fixture: the emitter must keep the chain non-passive
+ * for a *_synth label even without the stored generator flag. */
+static const LADSPA_Descriptor desc_synth = {
+    9997, "fixture_synth", 0, "Fixture Synth", "hururack tests", "none",
+    5, descs, (const char **)names, hints, NULL,
+    inst, conn, NULL, runx, NULL, NULL, NULL, clean,
+};
+
 const LADSPA_Descriptor *ladspa_descriptor(unsigned long i)
 {
     if (i == 0) return &desc;
     if (i == 1) return &desc_utf8;
+    if (i == 2) return &desc_synth;
     return NULL;
 }

@@ -254,14 +254,13 @@ int hr_emit_conf_ex(FILE *out, const HrRack *r, const char *target,
     fprintf(out, "            }\n");
     /* A generator slot makes sound on its own, so the chain must keep
      * processing while nothing feeds rack.sink: passive nodes only run
-     * while a player feeds them. Explicit per-slot flag in state;
-     * labels ending in _synth imply it for states predating the flag. */
+     * while a player feeds them. The per-slot flag lives in state (inferred
+     * on load/add from hr_label_is_generator, so autodrums/hurusampler and
+     * *_synth labels are covered even in older state files). */
     int has_generator = 0;
-    for (int i = 0; i < r->count; ++i) {
-        const size_t n = strlen(r->slot[i].label);
-        if (r->slot[i].generator) has_generator = 1;
-        else if (n > 6 && strcmp(r->slot[i].label + n - 6, "_synth") == 0) has_generator = 1;
-    }
+    for (int i = 0; i < r->count; ++i)
+        if (r->slot[i].generator || hr_label_is_generator(r->slot[i].label))
+            has_generator = 1;
     fprintf(out, "            capture.props = {\n");
     if (source_mode) {
         /* Tap the selected source (mic or sink monitor): the capture stream

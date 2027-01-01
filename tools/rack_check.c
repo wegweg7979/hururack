@@ -182,6 +182,33 @@ int main(void)
           "non-finite/negative/huge control lines are dropped; a duplicate index replaces");
     check(hx.slot[0].generator == 1, "generator = 1 line loads onto its slot");
 
+    /* Known suite generators are inferred from the label when an older or
+     * hand-written state file has no generator = 1 line: autodrums and
+     * hurusampler make sound on their own, so the chain must stay non-passive. */
+    check(hr_label_is_generator("autodrums") && hr_label_is_generator("hurusampler") &&
+          hr_label_is_generator("hurukey_synth") && hr_label_is_generator("my_synth") &&
+          !hr_label_is_generator("hurusat_sat") && !hr_label_is_generator("flexeq_eq") &&
+          !hr_label_is_generator("huruecho_tape_echo") && !hr_label_is_generator(""),
+          "hr_label_is_generator: *_synth, autodrums, hurusampler only");
+    {
+        char genpath[512];
+        snprintf(genpath, sizeof(genpath), "%s/gen.conf", dir);
+        FILE *gf = fopen(genpath, "w");
+        fprintf(gf, "slot = autodrums \"%s\"\ncontrol = 0 0\n"
+                    "slot = hurusampler \"/nonexistent/hurusampler.so\"\n"
+                    "slot = flexeq_eq \"%s\"\n",
+                cat.item[has_hs].plugin, cat.item[has_eq].plugin);
+        fclose(gf);
+        setenv("HURURACK_RACK", genpath, 1);
+        HrRack gi;
+        check(hr_rack_load(&gi) == 0 && gi.count == 3 &&
+              gi.slot[0].generator == 1 && gi.slot[1].generator == 1 &&
+              gi.slot[2].generator == 0,
+              "state load infers generator for autodrums/hurusampler, not for effects");
+        setenv("HURURACK_RACK", path, 1);
+        unlink(genpath);
+    }
+
     /* unreadable state is an error, not an empty rack */
     chmod(path, 0000);
     check(hr_rack_load(&hx) != 0, "an unreadable state file fails to load");
@@ -483,6 +510,20 @@ int main(void)
         check(hr_emit_conf(f, &fr, "hw.sink", err, sizeof(err)) == 0 &&
               (slurp(f, out, 65536), strstr(out, "node.passive") == NULL),
               "generator flag (no _synth label) makes the chain non-passive");
+
+        /* A *_synth label implies a generator at emit time too (the
+         * emitter's fallback for racks built without hr_rack_load/add). */
+        fr.slot[0].generator = 0;
+        snprintf(fr.slot[0].label, sizeof(fr.slot[0].label), "fixture_synth");
+        reset_file(f);
+        check(hr_emit_conf(f, &fr, "hw.sink", err, sizeof(err)) == 0 &&
+              (slurp(f, out, 65536), strstr(out, "node.passive") == NULL),
+              "a _synth label is emitted non-passive without the flag");
+        snprintf(fr.slot[0].label, sizeof(fr.slot[0].label), "fixture_weird");
+        reset_file(f);
+        check(hr_emit_conf(f, &fr, "hw.sink", err, sizeof(err)) == 0 &&
+              (slurp(f, out, 65536), strstr(out, "node.passive") != NULL),
+              "a plain effect label stays passive without the flag");
 
         /* UTF-8 port names: valid sequences pass through, bad bytes become U+FFFD */
         HrPlugin fu;

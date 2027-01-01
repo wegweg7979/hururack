@@ -46,6 +46,8 @@ void GuiTests::init()
     qputenv("HURURACK_RACK", (m_tmp->path() + "/config/hururack/rack.conf").toUtf8());
     qunsetenv("HURUSAT_SHARED");
     qunsetenv("FLEXEQ_SHARED");
+    qunsetenv("AUTODRUMS_SHARED");
+    qunsetenv("HURUECHO_SHARED");
     qunsetenv("HURURACK_GUI_TIMEOUT_MS");
 }
 
@@ -200,6 +202,8 @@ void GuiTests::editorsCoverOwnPlugins()
         {QStringLiteral("hurusampler"), QStringLiteral("hurusampler-gui")},
         {QStringLiteral("hurukey_synth"), QStringLiteral("hurukey-gui")},
         {QStringLiteral("huruverb_reverb"), QStringLiteral("huruverb-gui")},
+        {QStringLiteral("autodrums"), QStringLiteral("autodrums-gui")},
+        {QStringLiteral("huruecho_tape_echo"), QStringLiteral("huruecho-gui")},
     };
     int checked = 0;
     for (const auto &pair : expected) {
@@ -209,6 +213,13 @@ void GuiTests::editorsCoverOwnPlugins()
         const QVariantMap slot = rack.slotList().last().toMap();
         QCOMPARE(slot.value("label").toString(), pair.first);
         QCOMPARE(slot.value("editor").toString(), pair.second);
+        // The suite generators make sound on their own: adding them from the
+        // window must mark the slot generator so the rack stays non-passive.
+        if (pair.first == QStringLiteral("autodrums") ||
+            pair.first == QStringLiteral("hurusampler") ||
+            pair.first == QStringLiteral("hurukey_synth"))
+            QVERIFY2(slot.value("generator").toBool(),
+                     qPrintable(pair.first + QStringLiteral(" slot is not marked generator")));
         ++checked;
     }
     QVERIFY2(checked > 0, "none of the own plugins with editors were found");
@@ -393,6 +404,35 @@ void GuiTests::liveBypassFlagWins()
     QCOMPARE(rack.liveBypassed(QStringLiteral("flexeq_eq")), -1);
 
     qunsetenv("FLEXEQ_SHARED");
+
+    // autodrums publishes pseq/running/bypassed at 3840/3844/3848, magic ADM1.
+    const QString adShared = m_tmp->path() + "/autodrums-test.shared";
+    qputenv("AUTODRUMS_SHARED", adShared.toUtf8());
+    auto writeAdShared = [&adShared](uint32_t magic, int pseq, int running, int bypassed) {
+        QFile f(adShared);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QByteArray blob(4096, '\0');
+        memcpy(blob.data(), &magic, 4);
+        auto *ints = reinterpret_cast<int *>(blob.data());
+        ints[3840 / 4] = pseq;
+        ints[3844 / 4] = running;
+        ints[3848 / 4] = bypassed;
+        f.write(blob);
+        f.close();
+    };
+    writeAdShared(0x41444D31u, 2, 1, 1);
+    const QVariantMap ad = findAvail(rack.available(), QStringLiteral("autodrums"));
+    if (!ad.isEmpty()) {
+        rack.addPlugin(ad.value("label").toString(), ad.value("plugin").toString());
+        QCOMPARE(rack.liveBypassed(QStringLiteral("autodrums")), 1);
+        writeAdShared(0x41444D31u, 3, 1, 1);
+        QCOMPARE(rack.liveBypassed(QStringLiteral("autodrums")), -1); // odd pseq
+        writeAdShared(0x41444D31u, 2, 0, 1);
+        QCOMPARE(rack.liveBypassed(QStringLiteral("autodrums")), -1); // stopped
+        writeAdShared(0xdeadbeefu, 2, 1, 1);
+        QCOMPARE(rack.liveBypassed(QStringLiteral("autodrums")), -1); // bad magic
+    }
+    qunsetenv("AUTODRUMS_SHARED");
 }
 
 void GuiTests::editMoveRemove()

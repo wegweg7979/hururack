@@ -17,7 +17,7 @@
 #   hururack-ctl reload              # rewrite config + restart (after state edits)
 #   hururack-ctl status
 #   hururack-ctl init | list | available
-#   hururack-ctl add LABEL [--plugin PATH]
+#   hururack-ctl add LABEL [--plugin PATH] [--generator]
 #   hururack-ctl remove N
 #   hururack-ctl move N up|down
 #   hururack-ctl set N CTRL VALUE
@@ -87,7 +87,7 @@ filter graph is the rack slots in order: s0 -> s1 -> ...).
   hururack-ctl reload              # rewrite config + restart (after state edits)
   hururack-ctl status [--porcelain]
   hururack-ctl init | list | available
-  hururack-ctl add LABEL [--plugin PATH]
+  hururack-ctl add LABEL [--plugin PATH] [--generator]
   hururack-ctl remove N
   hururack-ctl move N up|down
   hururack-ctl set N CTRL VALUE
@@ -663,6 +663,7 @@ while [ $# -gt 0 ]; do
         --no-restart) norestart=1; shift ;;
         --porcelain) porcelain=1; shift ;;
         --plugin) [ $# -ge 2 ] || die "--plugin needs a value"; args+=("--plugin" "$2"); shift 2 ;;
+        --generator) args+=("--generator"); shift ;;
         --) shift; while [ $# -gt 0 ]; do args+=("$1"); shift; done ;;
         # Negative numeric values (-6, -2.0, -.5) are positional control
         # values for `set`, never options.

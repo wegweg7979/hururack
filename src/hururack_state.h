@@ -46,9 +46,16 @@ int hr_rack_has_ctrl(const HrSlot *s, int ctrl_index); /* 1 if stored */
  * rack.conf. 0 means "PipeWire decides" (auto) for each half. The preset
  * lists are the whole contract — anything else is refused at the CLI and
  * ignored in a hand-edited state file. */
-int hr_clock_rate_valid(int rate);     /* 0 or 44100/48000/88200/96000/192000 */
-int hr_clock_quantum_valid(int q);     /* 0 or 128/256/512/1024/2048 */
-int hr_rack_set_clock(HrRack *r, int rate, int quantum); /* -1 = invalid */
+int  hr_clock_rate_valid(int rate);     /* 0 or 44100/48000/88200/96000/192000 */
+int  hr_clock_quantum_valid(int q);     /* 0 or 128/256/512/1024/2048 */
+int  hr_rack_set_clock(HrRack *r, int rate, int quantum); /* -1 = invalid */
+
+/* True for plugins that make sound on their own and keep the chain running
+ * with no input: labels ending in "_synth", plus the suite generators whose
+ * labels carry no suffix (hurusampler, autodrums). hr_rack_load() and
+ * hr_rack_add() set the slot's generator flag from this, and the emitter
+ * keeps the chain non-passive. */
+int  hr_label_is_generator(const char *label);
 
 #ifdef __cplusplus
 }
