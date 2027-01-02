@@ -55,6 +55,8 @@ QString editorForLabel(const char *label, const char *pluginPath)
         return QStringLiteral("huruverb-gui");
     if (!strcmp(label, "hurukey_synth") && so == QStringLiteral("hurukey.so"))
         return QStringLiteral("hurukey-gui");
+    if (!strcmp(label, "hurusynth_synth") && so == QStringLiteral("hurusynth.so"))
+        return QStringLiteral("hurusynth-gui");
     if (!strcmp(label, "huruexciter_ax") && so == QStringLiteral("huruexciter.so"))
         return QStringLiteral("huruexciter-gui");
     if (!strcmp(label, "hurumeter_meter") && so == QStringLiteral("hurumeter.so"))
@@ -110,6 +112,7 @@ const LiveBypassSpec kLiveBypassSpecs[] = {
     { "huruexciter_ax",   "huruexciter.so", "HURUEXCITER_SHARED", "huruexciter", 128,  0x48584537u, false },
     { "hurumeter_meter",  "hurumeter.so",   "HURUMETER_SHARED",   "hurumeter",   52,   0x48554d31u, false },
     { "hurukey_synth",    "hurukey.so",     "HURUKEY_SHARED",     "hurukey",     136,  0x484b5931u, false },
+    { "hurusynth_synth",  "hurusynth.so",   "HURUSYNTH_SHARED",   "hurusynth",   596,  0x48535931u, false },
     { "hurusampler",      "hurusampler.so", "HURUSAMPLER_SHARED", "hurusampler", 4660, 0x48534d31u, false },
     { "autodrums",        "autodrums.so",   "AUTODRUMS_SHARED",   "autodrums",   3840, 0x41444d31u, false },
     { "huruecho_tape_echo","huruecho.so",   "HURUECHO_SHARED",    "huruecho",    60,   0x48454331u, false },

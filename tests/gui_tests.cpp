@@ -58,6 +58,7 @@ void GuiTests::init()
     qunsetenv("FLEXEQ_SHARED");
     qunsetenv("AUTODRUMS_SHARED");
     qunsetenv("HURUECHO_SHARED");
+    qunsetenv("HURUSYNTH_SHARED");
     qunsetenv("HURURACK_GUI_TIMEOUT_MS");
 }
 
@@ -235,6 +236,7 @@ void GuiTests::editorsCoverOwnPlugins()
         {QStringLiteral("hurumeter_meter"), QStringLiteral("hurumeter-gui")},
         {QStringLiteral("hurusampler"), QStringLiteral("hurusampler-gui")},
         {QStringLiteral("hurukey_synth"), QStringLiteral("hurukey-gui")},
+        {QStringLiteral("hurusynth_synth"), QStringLiteral("hurusynth-gui")},
         {QStringLiteral("huruverb_reverb"), QStringLiteral("huruverb-gui")},
         {QStringLiteral("autodrums"), QStringLiteral("autodrums-gui")},
         {QStringLiteral("huruecho_tape_echo"), QStringLiteral("huruecho-gui")},
@@ -251,7 +253,8 @@ void GuiTests::editorsCoverOwnPlugins()
         // window must mark the slot generator so the rack stays non-passive.
         if (pair.first == QStringLiteral("autodrums") ||
             pair.first == QStringLiteral("hurusampler") ||
-            pair.first == QStringLiteral("hurukey_synth"))
+            pair.first == QStringLiteral("hurukey_synth") ||
+            pair.first == QStringLiteral("hurusynth_synth"))
             QVERIFY2(slot.value("generator").toBool(),
                      qPrintable(pair.first + QStringLiteral(" slot is not marked generator")));
         ++checked;
@@ -467,6 +470,36 @@ void GuiTests::liveBypassFlagWins()
         QCOMPARE(rack.liveBypassed(QStringLiteral("autodrums")), -1); // bad magic
     }
     qunsetenv("AUTODRUMS_SHARED");
+
+    // hurusynth publishes pseq/running/bypassed at 596/600/604 (offsetof
+    // against src/hurusynth_shared.h), magic "HSY1".
+    const QString hyShared = m_tmp->path() + "/hurusynth-test.shared";
+    qputenv("HURUSYNTH_SHARED", hyShared.toUtf8());
+    auto writeHyShared = [&hyShared](uint32_t magic, int pseq, int running, int bypassed) {
+        QFile f(hyShared);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QByteArray blob(1024, '\0');
+        memcpy(blob.data(), &magic, 4);
+        auto *ints = reinterpret_cast<int *>(blob.data());
+        ints[596 / 4] = pseq;
+        ints[600 / 4] = running;
+        ints[604 / 4] = bypassed;
+        f.write(blob);
+        f.close();
+    };
+    writeHyShared(0x48535931u, 2, 1, 1);
+    const QVariantMap hy = findAvail(rack.available(), QStringLiteral("hurusynth_synth"));
+    if (!hy.isEmpty()) {
+        rack.addPlugin(hy.value("label").toString(), hy.value("plugin").toString());
+        QCOMPARE(rack.liveBypassed(QStringLiteral("hurusynth_synth")), 1);
+        writeHyShared(0x48535931u, 3, 1, 1);
+        QCOMPARE(rack.liveBypassed(QStringLiteral("hurusynth_synth")), -1); // odd pseq
+        writeHyShared(0x48535931u, 2, 0, 1);
+        QCOMPARE(rack.liveBypassed(QStringLiteral("hurusynth_synth")), -1); // stopped
+        writeHyShared(0xdeadbeefu, 2, 1, 1);
+        QCOMPARE(rack.liveBypassed(QStringLiteral("hurusynth_synth")), -1); // bad magic
+    }
+    qunsetenv("HURUSYNTH_SHARED");
 }
 
 void GuiTests::editMoveRemove()

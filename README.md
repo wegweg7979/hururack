@@ -53,7 +53,7 @@ bash bin/gui-test           # Qt tests + offscreen window render
   slot marks a sound-producing plugin: the emitted chain then stays
   non-passive so it runs with no input. Suite generators are marked
   automatically on `add` and on state load even without the line:
-  labels ending in `_synth` (hurukey_synth) plus the two whose labels carry
+  labels ending in `_synth` (hurukey_synth, hurusynth_synth) plus the two whose labels carry
   no suffix — `autodrums` and `hurusampler`; use `add --generator` for any
   other generator plugin. Without the flag a generator slot sits in a
   passive chain, which PipeWire suspends while nothing feeds `rack.sink`, so
@@ -265,8 +265,8 @@ Keys: `Space` play/stop transport, `[`/`]` tempo ±1, `{`/`}` tempo ±5,
   `apply (restart)` with the value already stored if the live send fails),
   never a 0..1 slider; `edit` on every
   slot (starts hurusat-gui / flexeq-gui / speechfit-gui / huruverb-gui /
-  hurukey-gui / huruexciter-gui / hurumeter-gui / hurusampler-gui /
-  autodrums-gui / huruecho-gui when that
+  hurukey-gui / hurusynth-gui / huruexciter-gui / hurumeter-gui /
+  hurusampler-gui / autodrums-gui / huruecho-gui when that
   plugin is in the rack, or reports that a generic LADSPA has no dedicated
   window), `↑`/`↓` reorder, `remove`. A slot with its own editor window
   shows no generic sliders at all (when its editor binary is installed;

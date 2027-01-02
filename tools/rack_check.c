@@ -323,7 +323,8 @@ int main(void)
      * hand-written state file has no generator = 1 line: autodrums and
      * hurusampler make sound on their own, so the chain must stay non-passive. */
     check(hr_label_is_generator("autodrums") && hr_label_is_generator("hurusampler") &&
-          hr_label_is_generator("hurukey_synth") && hr_label_is_generator("my_synth") &&
+          hr_label_is_generator("hurukey_synth") && hr_label_is_generator("hurusynth_synth") &&
+          hr_label_is_generator("my_synth") &&
           !hr_label_is_generator("hurusat_sat") && !hr_label_is_generator("flexeq_eq") &&
           !hr_label_is_generator("huruecho_tape_echo") && !hr_label_is_generator(""),
           "hr_label_is_generator: *_synth, autodrums, hurusampler only");
