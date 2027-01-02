@@ -13,6 +13,8 @@
 #   hururack-ctl latency FRAMES|auto # pin/release the graph quantum live
 #   hururack-ctl rate [44100|48000|88200|96000|192000|auto]
 #   hururack-ctl buffer [128|256|512|1024|2048|auto]  # graph quantum (persistent)
+#   hururack-ctl tempo [BPM] | swing [0..0.75]       # master transport (persistent, live)
+#   hururack-ctl play | stop | transport           # shared musical clock for generators
 #   hururack-ctl retarget [--target NAME]
 #   hururack-ctl reload              # rewrite config + restart (after state edits)
 #   hururack-ctl status
@@ -21,6 +23,7 @@
 #   hururack-ctl remove N
 #   hururack-ctl move N up|down
 #   hururack-ctl set N CTRL VALUE
+#   hururack-ctl set-live N CTRL VALUE  # store + apply one control live (no restart)
 #
 # Structural edits (add/remove/move) and generic control sets rewrite the chain
 # config and restart PipeWire when the chain is installed: the filter graph is
@@ -51,6 +54,9 @@ CONF="$CONF_DIR/90-hururack-sink.conf"
 # Owned session clock profile (forced rate + pinned quantum). Written and
 # removed only by this ctl; never a user pipewire.conf edit.
 CLOCK_CONF="$CONF_DIR/90-hururack-clock.conf"
+# Shared musical transport clock (see glue_clock.h) read by generator slots.
+RUNTIME_DIR_CLOCK="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+TRANSPORT_CLOCK="${HURURACK_CLOCK:-$RUNTIME_DIR_CLOCK/hururack-clock-$(id -u).shared}"
 DRYRUN="${HURURACK_CTL_DRYRUN:-0}"
 
 # The hururack binary is expected next to this script (make install puts
@@ -83,6 +89,8 @@ filter graph is the rack slots in order: s0 -> s1 -> ...).
   hururack-ctl latency FRAMES|auto # pin the graph quantum live, or release it with auto
   hururack-ctl rate [44100|48000|88200|96000|192000|auto]   # forced graph sample rate (persistent)
   hururack-ctl buffer [128|256|512|1024|2048|auto]         # pinned graph quantum in frames (persistent)
+  hururack-ctl tempo [BPM] | swing [0..0.75]               # master transport (persistent + live)
+  hururack-ctl play | stop | transport                     # shared clock for generator slots
   hururack-ctl retarget [--target NAME]
   hururack-ctl reload              # rewrite config + restart (after state edits)
   hururack-ctl status [--porcelain]
@@ -91,6 +99,7 @@ filter graph is the rack slots in order: s0 -> s1 -> ...).
   hururack-ctl remove N
   hururack-ctl move N up|down
   hururack-ctl set N CTRL VALUE
+  hururack-ctl set-live N CTRL VALUE   # store + send live through pwset (no restart)
 
 Structural edits (add/remove/move) and generic control sets rewrite the chain
 config and restart PipeWire when the chain is installed: the filter graph is
@@ -543,6 +552,61 @@ find_pwset() {
     fi
 }
 
+# Resolve control metadata (canonical name, clamped value, integer kind)
+# against the rack state without writing anything.
+resolve_control() {
+    "$BIN" --resolve-control "$1" "$2" "$3"
+}
+
+# Store and apply one slot control live through the running filter-chain
+# node's SPA_PARAM_Props params ("s<N>:<Control Name>"), no restart. Uses
+# the same pwset path as bypass-slot; the value stays stored in rack.conf
+# first, so a failed live send can still be applied with reload/apply.
+set_live_cmd() {
+    local slot="${1:-}" ctrl="${2:-}" raw="${3:-}" extra="${4:-}"
+    local info val isint name sendval key node out helper id
+    need "$BIN"
+    [ -n "$slot" ] && [ -n "$ctrl" ] && [ -n "$raw" ] && [ -z "$extra" ] \
+        || die "usage: hururack-ctl set-live N CTRL VALUE"
+    case "$slot" in ''|*[!0-9]*) die "usage: hururack-ctl set-live N CTRL VALUE" ;; esac
+    info=$(resolve_control "$slot" "$ctrl" "$raw" 2>&1) || die "$info"
+    val=$(printf '%s\n' "$info" | sed -n 's/^value=//p')
+    isint=$(printf '%s\n' "$info" | sed -n 's/^int=//p')
+    name=$(printf '%s\n' "$info" | sed -n 's/^name=//p')
+    [ -n "$val" ] && [ -n "$name" ] || die "could not resolve control $ctrl on slot $slot"
+    if [ "$isint" = 1 ]; then
+        sendval=$(awk -v v="$val" 'BEGIN { printf "%.0f", v }')
+    else
+        sendval="$val"
+        # pwset treats integer literals as Int pods; a float control needs a
+        # decimal point so "1" is sent as "1.0".
+        case "$sendval" in *.*|*[eE]*) ;; *) sendval="${sendval}.0" ;; esac
+    fi
+    key="s${slot}:${name}"
+    node=rack.sink
+    if [ "$(cur_input)" != system ]; then
+        node=rack.capture
+    fi
+    if [ "$DRYRUN" = 1 ]; then
+        echo "dry-run: pwset $node \"$key\" $sendval"
+        return 0
+    fi
+    # Store first: the value must survive a failed live send and be applied
+    # on the next reload/apply exactly like the window's Bypass fallback.
+    out=$("$BIN" set "$slot" "$ctrl" "$raw" 2>&1) || die "$out"
+    helper=$(find_pwset)
+    if [ -z "$helper" ]; then
+        die "pwset not found (build with pipewire-devel: make) — value stored; use 'hururack-ctl reload' to apply"
+    fi
+    id=$(status_node_id "$node")
+    if [ -z "$id" ]; then
+        die "node $node not found (chain off?) — value stored; use 'hururack-ctl reload' to apply"
+    fi
+    out=$("$helper" "$node" "$key" "$sendval" 2>&1) \
+        || die "$out — value stored; use 'hururack-ctl reload' to apply"
+    echo "slot $slot $name = $val applied live (no restart)"
+}
+
 # Toggle slot $1's own 0..1 Bypass control through the running filter-chain
 # node's SPA_PARAM_Props params (key "s<N>:Bypass"), no restart. The helper
 # resolves the node by name and refuses an unknown key; the rest of the
@@ -633,6 +697,20 @@ route_after_apply() {
     case "$def" in rack*) restore_default ;; esac
 }
 
+# Master transport (musical clock shared with autodrums/hurukey/sampler).
+# State lives in rack.conf (bpm/swing) and the shared runtime clock file;
+# none of these touch PipeWire, so they never restart the graph.
+transport_set() {
+    local flag="$1" val="${2:-}" out
+    need "$BIN"
+    if [ -n "$val" ]; then
+        out=$("$BIN" --set-transport "$flag" "$val" 2>&1) || die "$out"
+    else
+        out=$("$BIN" --set-transport "$flag" 2>&1) || die "$out"
+    fi
+    echo "$out"
+}
+
 # Apply the current state to a live chain: rewrite config, restart, re-route.
 # $1 optionally overrides the recorded input (the caller is changing it).
 apply_live() {
@@ -690,6 +768,9 @@ add|remove|move|set)
         echo "stored; enable the chain with: hururack-ctl on"
     fi
     ;;
+set-live)
+    set_live_cmd "${args[0]:-}" "${args[1]:-}" "${args[2]:-}" "${args[3]:-}"
+    ;;
 on)
     need "$BIN"
     others=$(other_chains)
@@ -732,21 +813,30 @@ on)
     fi
     ;;
 off)
-    if [ ! -f "$CONF" ] && [ ! -f "$CLOCK_CONF" ]; then
+    had_conf=0; [ -f "$CONF" ] && had_conf=1
+    had_clock=0; [ -f "$CLOCK_CONF" ] && had_clock=1
+    had_transport=0; [ -f "$TRANSPORT_CLOCK" ] && had_transport=1
+    if [ "$had_conf" = 0 ] && [ "$had_clock" = 0 ] && [ "$had_transport" = 0 ]; then
         echo "chain is not installed; nothing to remove"
         exit 0
     fi
     if [ "$DRYRUN" = 1 ] && [ "${HURURACK_CTL_DRYRUN_WRITE:-0}" != 1 ]; then
-        echo "dry-run: would remove $CONF and $CLOCK_CONF"
+        [ "$had_conf" = 1 ] || [ "$had_clock" = 1 ] && echo "dry-run: would remove $CONF and $CLOCK_CONF"
+        [ "$had_transport" = 1 ] && echo "dry-run: would disable transport clock $TRANSPORT_CLOCK"
     else
-        had_clock=0; [ -f "$CLOCK_CONF" ] && had_clock=1
         rm -f "$CONF" "$CLOCK_CONF"
-        echo "removed hururack config"
+        [ -x "$BIN" ] && "$BIN" --disable-transport >/dev/null 2>&1 || true
+        [ "$had_conf" = 1 ] || [ "$had_clock" = 1 ] && echo "removed hururack config"
         [ "$had_clock" = 1 ] && echo "removed clock config $CLOCK_CONF"
+        [ "$had_transport" = 1 ] && echo "stopped transport clock"
     fi
-    restart_pw
-    if [ "$(cur_input)" = system ]; then
-        restore_default
+    # Only restart PipeWire when a daemon config was actually installed: a
+    # transport-only off just disables the shared clock file.
+    if [ "$had_conf" = 1 ] || [ "$had_clock" = 1 ]; then
+        restart_pw
+        if [ "$(cur_input)" = system ]; then
+            restore_default
+        fi
     fi
     # Source mode never owned the default sink, so it is left exactly as the
     # user had it (the rack's nodes are gone with the config; the recorded
@@ -780,6 +870,34 @@ rate)
             *) die "usage: hururack-ctl rate [44100|48000|88200|96000|192000|auto]" ;;
         esac
     fi
+    ;;
+tempo)
+    v="${args[0]:-}"
+    if [ -z "$v" ]; then
+        need "$BIN"; "$BIN" --transport
+    else
+        transport_set --bpm "$v"
+    fi
+    ;;
+swing)
+    v="${args[0]:-}"
+    if [ -z "$v" ]; then
+        need "$BIN"; "$BIN" --transport
+    else
+        case "$v" in
+            ''|*[!0-9.]*|*.*.*|.*|*.) die "usage: hururack-ctl swing [0..0.75]" ;;
+        esac
+        transport_set --swing "$v"
+    fi
+    ;;
+play)
+    transport_set --play
+    ;;
+stop)
+    transport_set --stop
+    ;;
+transport)
+    need "$BIN"; "$BIN" --transport
     ;;
 buffer)
     v="${args[0]:-}"
@@ -878,6 +996,10 @@ status)
     rate_now=$(printf '%s' "$prof" | sed -n 's/.*rate=\([0-9][0-9]*\).*/\1/p'); [ -n "$rate_now" ] || rate_now=0
     quantum_now=$(printf '%s' "$prof" | sed -n 's/.*quantum=\([0-9][0-9]*\).*/\1/p'); [ -n "$quantum_now" ] || quantum_now=0
     clock_live=0; [ -f "$CLOCK_CONF" ] && clock_live=1
+    tp_line=$([ -x "$BIN" ] && "$BIN" --transport 2>/dev/null || echo 'bpm=124 swing=0 playing=0')
+    tempo_now=$(printf '%s' "$tp_line" | sed -n 's/.*bpm=\([^ ]*\).*/\1/p'); [ -n "$tempo_now" ] || tempo_now=124
+    swing_now=$(printf '%s' "$tp_line" | sed -n 's/.*swing=\([^ ]*\).*/\1/p'); [ -n "$swing_now" ] || swing_now=0
+    playing_now=$(printf '%s' "$tp_line" | sed -n 's/.*playing=\([^ ]*\).*/\1/p'); [ -n "$playing_now" ] || playing_now=0
     if [ "$porcelain" = 1 ]; then
         # Stable machine-readable form for the GUI; the human format
         # below is free to change, this one is a contract.
@@ -891,6 +1013,9 @@ status)
         echo "rate=$rate_now"
         echo "quantum=$quantum_now"
         echo "clock_live=$clock_live"
+        echo "tempo=$tempo_now"
+        echo "swing=$swing_now"
+        echo "playing=$playing_now"
         echo "slots=$([ -x "$BIN" ] && "$BIN" --list 2>/dev/null | awk '$1 ~ /^[0-9]+$/ {n++} END {print n+0}')"
         exit 0
     fi
@@ -900,6 +1025,7 @@ status)
     if [ "$clock_live" = 1 ]; then clock_state=installed
     elif [ "$rate_now" != 0 ] || [ "$quantum_now" != 0 ]; then clock_state="stored, not installed"; fi
     echo "clock:    rate=$rate_now quantum=$quantum_now ($clock_state)"
+    echo "transport: bpm=$tempo_now swing=$swing_now playing=$playing_now"
     echo "target:   $(cat "$STATE_DIR/target" 2>/dev/null || echo '(unset)')"
     echo "input:    $(cur_input)"
     echo "slots:    $([ -x "$BIN" ] && $BIN --list 2>/dev/null | tr '\n' ' ') "

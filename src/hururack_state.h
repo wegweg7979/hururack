@@ -19,10 +19,17 @@ typedef struct {
     float  ctrl_val[HR_MAX_CTRL];
 } HrSlot;
 
+#define HR_TEMPO_DEFAULT 124.0
+#define HR_TEMPO_MIN     20.0
+#define HR_TEMPO_MAX     300.0
+#define HR_SWING_MAX     0.75
+
 typedef struct {
     int    count;
     int    rate;      /* forced graph rate (Hz); 0 = PipeWire decides */
     int    quantum;   /* pinned graph quantum (frames); 0 = PipeWire decides */
+    double tempo;     /* master transport BPM (quarter notes/min) */
+    double swing;     /* master transport swing, 0..HR_SWING_MAX */
     HrSlot slot[HR_MAX_SLOTS];
 } HrRack;
 
@@ -49,6 +56,13 @@ int hr_rack_has_ctrl(const HrSlot *s, int ctrl_index); /* 1 if stored */
 int  hr_clock_rate_valid(int rate);     /* 0 or 44100/48000/88200/96000/192000 */
 int  hr_clock_quantum_valid(int q);     /* 0 or 128/256/512/1024/2048 */
 int  hr_rack_set_clock(HrRack *r, int rate, int quantum); /* -1 = invalid */
+
+/* Master transport settings persisted in rack.conf (top-level `tempo =` /
+ * `swing =` lines).  BPM is 20..300; swing is 0..0.75.  Invalid values are
+ * refused at the CLI and ignored in a hand-edited state file (defaults stay
+ * 124 BPM / no swing). */
+int  hr_transport_valid(double tempo, double swing);
+int  hr_rack_set_transport(HrRack *r, double tempo, double swing); /* -1 = invalid */
 
 /* True for plugins that make sound on their own and keep the chain running
  * with no input: labels ending in "_synth", plus the suite generators whose

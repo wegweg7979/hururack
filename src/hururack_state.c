@@ -50,6 +50,21 @@ int hr_rack_set_clock(HrRack *r, int rate, int quantum)
     return 0;
 }
 
+int hr_transport_valid(double tempo, double swing)
+{
+    if (!isfinite(tempo) || !isfinite(swing)) return 0;
+    return tempo >= HR_TEMPO_MIN && tempo <= HR_TEMPO_MAX &&
+           swing >= 0.0 && swing <= HR_SWING_MAX;
+}
+
+int hr_rack_set_transport(HrRack *r, double tempo, double swing)
+{
+    if (!r || !hr_transport_valid(tempo, swing)) return -1;
+    r->tempo = tempo;
+    r->swing = swing;
+    return 0;
+}
+
 int hr_rack_path(char *buf, size_t n)
 {
     const char *env = getenv("HURURACK_RACK");
@@ -91,6 +106,8 @@ static void unquote(const char *in, char *out, size_t n)
 int hr_rack_load(HrRack *r)
 {
     memset(r, 0, sizeof(*r));
+    r->tempo = HR_TEMPO_DEFAULT;
+    r->swing = 0.0;
     char path[HR_PATH_LEN];
     if (hr_rack_path(path, sizeof(path)) != 0) return -1;
     FILE *f = fopen(path, "r");
@@ -123,6 +140,18 @@ int hr_rack_load(HrRack *r)
                     r->rate = (int)v;
                 else if (!strcmp(key, "quantum") && hr_clock_quantum_valid((int)v) && v == (long)(int)v)
                     r->quantum = (int)v;
+            }
+        } else if (!strcmp(key, "tempo") || !strcmp(key, "swing")) {
+            /* Master transport settings; a hand-edited out-of-range or
+             * non-finite value is ignored like the graph clock profile. */
+            char *end = NULL;
+            double v = strtod(val, &end);
+            if (end != val && end && !*end) {
+                if (!strcmp(key, "tempo")) {
+                    if (hr_transport_valid(v, 0.0)) r->tempo = v;
+                } else {
+                    if (hr_transport_valid(HR_TEMPO_DEFAULT, v)) r->swing = v;
+                }
             }
         } else if (!strcmp(key, "slot")) {
             if (r->count >= HR_MAX_SLOTS) { too_many = 1; cur = -1; continue; } /* keep reading: clock lines may follow */
@@ -228,6 +257,11 @@ int hr_rack_save(const HrRack *r)
     fprintf(f, "# slot = LABEL \"PLUGIN_SO\"  then one control = INDEX VALUE per port\n");
     if (r->rate > 0) fprintf(f, "rate = %d\n", r->rate);
     if (r->quantum > 0) fprintf(f, "quantum = %d\n", r->quantum);
+    const double tempo = hr_transport_valid(r->tempo, 0.0) ? r->tempo : HR_TEMPO_DEFAULT;
+    const double swing = (isfinite(r->swing) && r->swing >= 0.0 && r->swing <= HR_SWING_MAX)
+                             ? r->swing : 0.0;
+    fprintf(f, "tempo = %.9g\n", tempo);
+    fprintf(f, "swing = %.9g\n", swing);
     for (int i = 0; i < r->count; ++i) {
         const HrSlot *s = &r->slot[i];
         fprintf(f, "slot = %s \"%s\"\n", s->label, s->plugin);

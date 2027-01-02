@@ -12,6 +12,9 @@ REAL_HOME="${HOME:-/var/home/dan}"
 export HOME="$tmp/home"
 export XDG_CONFIG_HOME="$tmp/config"
 export XDG_STATE_HOME="$tmp/state"
+export XDG_RUNTIME_DIR="$tmp/run"
+mkdir -p "$XDG_RUNTIME_DIR"
+unset HURURACK_CLOCK || true
 export HURURACK_CTL_DRYRUN=1
 # The throwaway tree is the test's sandbox; let dry-run write the config there
 # so the emitted config can be inspected. Real dry-runs stay read-only.
@@ -454,7 +457,106 @@ if out=$("$ctl" bypass-slot 99 on 2>&1); then bad "bypass-slot 99 succeeded"; el
 if out=$("$ctl" bypass-slot 0 maybe 2>&1); then bad "bypass-slot 0 maybe succeeded"; else expect 'usage: hururack-ctl bypass-slot N on|off' "$out" "bypass-slot rejects a bad on/off word"; fi
 if out=$("$ctl" bypass-slot 0 2>&1); then bad "bypass-slot with no on/off succeeded"; else expect 'usage: hururack-ctl bypass-slot N on|off' "$out" "bypass-slot requires its on|off argument"; fi
 if out=$("$ctl" bypass-slot 1 on 2>&1); then bad "bypass-slot on amp (no Bypass) succeeded"; else expect 'slot 1 has no 0..1 Bypass control' "$out" "bypass-slot on a slot without Bypass names the missing control"; fi
+
+# --- set-live: any generic control live through pwset (no restart) ---
+# bps_rack: slot 0 flexeq Bypass (int control), slot 1 amp_stereo Gain (float 0..1).
+sl_rack="$bps_rack"
+sl_before=$(sha256sum "$sl_rack" | awk '{print $1}')
+out=$("$ctl" set-live 1 0 0.5 2>&1) || bad "set-live dry-run failed: $out"
+expect 'dry-run: pwset rack.sink "s1:Gain" 0.5' "$out" "set-live dry-run prints the live pwset line with the control name"
+out=$("$ctl" set-live 1 0 1 2>&1) || bad "set-live dry-run (int literal float) failed: $out"
+expect 'dry-run: pwset rack.sink "s1:Gain" 1.0' "$out" "set-live sends a float control as 1.0 (never an Int pod)"
+out=$("$ctl" set-live 0 0 5 2>&1) || bad "set-live dry-run (clamp) failed: $out"
+expect 'dry-run: pwset rack.sink "s0:Bypass" 1' "$out" "set-live clamps to the descriptor range before sending"
+out=$("$ctl" set-live 0 0 1 2>&1) || bad "set-live dry-run (int control) failed: $out"
+expect 'dry-run: pwset rack.sink "s0:Bypass" 1' "$out" "set-live sends an integer control as an integer"
+printf 'alsa_input.testmic\n' > "$XDG_STATE_HOME/hururack/input"
+out=$("$ctl" set-live 1 0 0.5 2>&1) || bad "set-live source-mode dry-run failed: $out"
+expect 'dry-run: pwset rack.capture "s1:Gain" 0.5' "$out" "set-live in source mode targets rack.capture"
+printf 'system\n' > "$XDG_STATE_HOME/hururack/input"
+if out=$("$ctl" set-live 1 0 2>&1); then bad "set-live missing value succeeded"; else expect 'usage: hururack-ctl set-live N CTRL VALUE' "$out" "set-live missing value prints usage"; fi
+if out=$("$ctl" set-live 99 0 1 2>&1); then bad "set-live missing slot succeeded"; else expect 'no slot 99' "$out" "set-live on a missing slot names the slot"; fi
+if out=$("$ctl" set-live 1 nope 1 2>&1); then bad "set-live bad control succeeded"; else expect 'has no control' "$out" "set-live on a missing control names it"; fi
+if out=$("$ctl" set-live 1 0 bananas 2>&1); then bad "set-live bad value succeeded"; else expect 'invalid value' "$out" "set-live rejects a non-numeric value"; fi
+sl_after=$(sha256sum "$sl_rack" | awk '{print $1}')
+[ "$sl_before" = "$sl_after" ] && ok "set-live dry-run and rejects leave rack.conf unchanged" || bad "set-live dry-run changed rack.conf"
+
+# Real live path with a logging pwset + wpctl status stub (no PipeWire here).
+sl_bin="$tmp/setlive-bin"
+mkdir -p "$sl_bin"
+cat > "$sl_bin/wpctl" <<'SLWPCTLEOF'
+#!/bin/sh
+if [ "$1 $2" = "status -n" ]; then echo "  42. rack.sink [vol: 1.00]"; fi
+exit 0
+SLWPCTLEOF
+cat > "$sl_bin/pwset" <<'SLPWSETEOF'
+#!/bin/sh
+echo "pwset $*" >> "${SL_LOG:-/dev/null}"
+if [ -f "${SL_FAIL:-/nonexistent}" ]; then echo "pwset: simulated failure" >&2; exit 1; fi
+exit 0
+SLPWSETEOF
+chmod +x "$sl_bin/wpctl" "$sl_bin/pwset"
+sl_log="$tmp/setlive.log"
+: > "$sl_log"
+out=$(HURURACK_CTL_DRYRUN=0 PATH="$sl_bin:$PATH" SL_LOG="$sl_log" SL_FAIL="$tmp/setlive.fail" "$ctl" set-live 1 0 0.5 2>&1) || bad "set-live real path failed: $out"
+expect 'slot 1 Gain = 0.5 applied live' "$out" "set-live reports the applied control live"
+expect 'rack.sink s1:Gain 0.5' "$(cat "$sl_log")" "set-live sends rack.sink s1:Gain to pwset"
+grep -q 'control = 0 0.5' "$sl_rack" || bad "set-live did not store the value in rack.conf"
+echo "$out" | grep -q 'restarting PipeWire' && bad "set-live live path restarted PipeWire" || ok "set-live live path does not restart PipeWire"
+: > "$sl_log"
+out=$(HURURACK_CTL_DRYRUN=0 PATH="$sl_bin:$PATH" SL_LOG="$sl_log" SL_FAIL="$tmp/setlive.fail" "$ctl" set-live 0 0 1 2>&1) || bad "set-live int control failed: $out"
+expect 'slot 0 Bypass = 1 applied live' "$out" "set-live applies an integer control"
+expect 'rack.sink s0:Bypass 1' "$(cat "$sl_log")" "set-live sends an integer control value as an integer"
+touch "$tmp/setlive.fail"
+if out=$(HURURACK_CTL_DRYRUN=0 PATH="$sl_bin:$PATH" SL_LOG="$sl_log" SL_FAIL="$tmp/setlive.fail" "$ctl" set-live 1 0 0.25 2>&1); then
+    bad "set-live with failing pwset reported success"
+else
+    expect 'simulated failure' "$out" "set-live reports the pwset failure"
+    expect 'value stored' "$out" "set-live failure says the value was stored"
+fi
+grep -q 'control = 0 0.25' "$sl_rack" || bad "set-live failure lost the stored value"
+rm -f "$tmp/setlive.fail"
 unset HURURACK_RACK
+
+# --- master transport: tempo/swing/play/stop share a runtime clock file ---
+tclock="$XDG_RUNTIME_DIR/hururack-clock-$(id -u).shared"
+out=$("$ctl" transport 2>&1) || bad "transport failed: $out"
+expect 'bpm=124 swing=0 playing=0' "$out" "transport reports the stored default (124 bpm, stopped)"
+out=$("$ctl" tempo 128 2>&1) || bad "tempo 128 failed: $out"
+expect 'bpm=128' "$out" "tempo 128 stores the new BPM"
+expect 'playing=0' "$out" "tempo change while stopped leaves transport stopped"
+[ ! -f "$tclock" ] && ok "tempo change alone does not create the shared clock file" || bad "tempo change created $tclock"
+echo "$out" | grep -q 'restarting PipeWire' && bad "tempo change restarted PipeWire" || ok "tempo change never restarts PipeWire"
+out=$("$ctl" swing 0.1 2>&1) || bad "swing 0.1 failed: $out"
+expect 'swing=0.1' "$out" "swing 0.1 stores the new swing"
+out=$("$ctl" play 2>&1) || bad "play failed: $out"
+expect 'playing=1' "$out" "play starts the transport"
+[ -f "$tclock" ] && ok "play creates the shared clock file" || bad "play did not create the shared clock file"
+echo "$out" | grep -q 'restarting PipeWire' && bad "play restarted PipeWire" || ok "play never restarts PipeWire"
+out=$("$ctl" transport 2>&1) || bad "transport (playing) failed: $out"
+expect 'bpm=128 swing=0.1 playing=1' "$out" "transport reports the live playing state"
+out=$("$ctl" tempo 126 2>&1) || bad "tempo 126 while playing failed: $out"
+expect 'bpm=126 swing=0.1 playing=1' "$out" "tempo edit while playing updates live and stays playing"
+out=$("$ctl" status --porcelain 2>&1) || bad "porcelain (transport) failed: $out"
+expect 'tempo=126' "$out" "porcelain reports tempo="
+expect 'swing=0.1' "$out" "porcelain reports swing="
+expect 'playing=1' "$out" "porcelain reports playing="
+out=$("$ctl" status 2>&1) || bad "status (transport) failed: $out"
+expect 'transport: bpm=126 swing=0.1 playing=1' "$out" "status shows the transport line"
+out=$("$ctl" stop 2>&1) || bad "stop failed: $out"
+expect 'playing=0' "$out" "stop pauses the transport"
+[ -f "$tclock" ] && ok "stop keeps the clock file (frozen at position)" || bad "stop removed the clock file"
+if out=$("$ctl" tempo 999 2>&1); then bad "tempo 999 accepted"; else expect '20..300' "$out" "tempo rejects out-of-range BPM"; fi
+if out=$("$ctl" swing 0.9 2>&1); then bad "swing 0.9 accepted"; else expect '0..0.75' "$out" "swing rejects out-of-range swing"; fi
+if out=$("$ctl" swing abc 2>&1); then bad "swing abc accepted"; else expect 'usage: hururack-ctl swing' "$out" "swing rejects a non-numeric value"; fi
+out=$("$ctl" transport 2>&1) || bad "transport after rejected edits failed: $out"
+expect 'bpm=126 swing=0.1 playing=0' "$out" "rejected transport edits left stored values intact"
+out=$("$ctl" tempo 126 --bogus 2>&1) && bad "tempo extra arg accepted" || ok "tempo rejects extra arguments (CLI strictness)"
+out=$("$ctl" off 2>&1) || bad "off with transport clock failed: $out"
+expect 'stopped transport clock' "$out" "off reports stopping the transport clock"
+[ ! -f "$tclock" ] && ok "off removes the shared transport clock file" || bad "off left $tclock behind"
+out=$("$ctl" transport 2>&1) || bad "transport after off failed: $out"
+expect 'bpm=126 swing=0.1 playing=0' "$out" "off keeps stored tempo/swing but reports stopped"
 
 # --- real dry-run (WRITE unset) must be read-only: rate/buffer/off ---
 # The whole suite above runs with WRITE=1, which would mask a leaked write.

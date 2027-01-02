@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "glue_clock.h"
 #include "hururack_emit.h"
 #include "hururack_scan.h"
 #include "hururack_state.h"
@@ -46,6 +47,113 @@ static void check_clock_profile(void)
           "hr_rack_set_clock refuses an invalid rate / negative quantum");
     check(hr_rack_set_clock(&r, 0, 0) == 0 && r.rate == 0 && r.quantum == 0,
           "hr_rack_set_clock stores auto/auto");
+}
+
+/* Shared musical transport clock: deterministic anchor math, continuity on
+ * tempo/swing/transport changes, epoch changes only on real edits, and the
+ * reader picking up create/replace/disable. */
+static void check_transport_clock(void)
+{
+    char dir[] = "/tmp/hrtclockXXXXXX";
+    if (!mkdtemp(dir)) { perror("mkdtemp"); return; }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/clock.shared", dir);
+
+    GlueClock c;
+    const long long t0 = 1000000000000LL;
+    check(glue_clock_apply(path, GLUE_CLOCK_SET_BPM | GLUE_CLOCK_SET_SWING |
+                                  GLUE_CLOCK_SET_PLAYING,
+                           120.0, 0.1, 1, t0, &c) == 0 &&
+          c.active == 1 && c.bpm == 120.0 && c.swing == 0.1 && c.playing == 1 &&
+          c.anchor_beat == 0.0 && c.anchor_mono_ns == t0 && c.epoch == 1,
+          "clock create playing at 120 BPM anchors beat 0 at t0 (epoch 1)");
+    check(fabs(glue_clock_beat_at(&c, t0) - 0.0) < 1e-9 &&
+          fabs(glue_clock_beat_at(&c, t0 + 500000000LL) - 1.0) < 1e-9 &&
+          fabs(glue_clock_beat_at(&c, t0 + 2000000000LL) - 4.0) < 1e-9,
+          "beat_at: 120 BPM advances 2 beats/s from the anchor");
+
+    GlueClockShared *sh = glue_clock_open(path, 0);
+    GlueClock rd;
+    check(sh != NULL && glue_clock_read(sh, &rd) && rd.active && rd.bpm == 120.0 &&
+          rd.epoch == c.epoch && fabs(rd.anchor_beat - c.anchor_beat) < 1e-9,
+          "shared clock reads back the written snapshot");
+    if (sh) glue_clock_close(sh);
+
+    /* tempo change re-anchors at the current beat: no jump, new rate after */
+    const long long t1 = t0 + 1000000000LL; /* beat 2.0 at 120 BPM */
+    check(glue_clock_apply(path, GLUE_CLOCK_SET_BPM, 60.0, 0.0, 0, t1, &c) == 0 &&
+          c.bpm == 60.0 && c.playing == 1 && fabs(c.anchor_beat - 2.0) < 1e-9 &&
+          c.anchor_mono_ns == t1 && c.epoch == 2,
+          "tempo change to 60 preserves playing, re-anchors at beat 2 (epoch 2)");
+    check(fabs(glue_clock_beat_at(&c, t1 + 1000000000LL) - 3.0) < 1e-9,
+          "after the tempo change the beat advances 1/s instead of 2/s");
+
+    /* swing-only change bumps epoch, keeps position */
+    const long long t2 = t1 + 500000000LL; /* beat 2.5 */
+    check(glue_clock_apply(path, GLUE_CLOCK_SET_SWING, 0.0, 0.25, 0, t2, &c) == 0 &&
+          c.swing == 0.25 && fabs(c.anchor_beat - 2.5) < 1e-9 && c.epoch == 3,
+          "swing change re-anchors at the current beat (epoch 3)");
+
+    /* stop freezes the beat; play resumes from the frozen position */
+    const long long t3 = t2 + 500000000LL; /* beat 3.0 */
+    check(glue_clock_apply(path, GLUE_CLOCK_SET_PLAYING, 0, 0, 0, t3, &c) == 0 &&
+          c.playing == 0 && fabs(c.anchor_beat - 3.0) < 1e-9 && c.epoch == 4,
+          "stop freezes the transport at beat 3 (epoch 4)");
+    check(fabs(glue_clock_beat_at(&c, t3 + 10000000000LL) - 3.0) < 1e-9,
+          "while stopped beat_at stays at the frozen position");
+    const long long t4 = t3 + 10000000000LL;
+    check(glue_clock_apply(path, GLUE_CLOCK_SET_PLAYING, 0, 0, 1, t4, &c) == 0 &&
+          c.playing == 1 && fabs(c.anchor_beat - 3.0) < 1e-9 &&
+          c.anchor_mono_ns == t4 && c.epoch == 5,
+          "play resumes from the frozen beat without jumping (epoch 5)");
+    check(fabs(glue_clock_beat_at(&c, t4 + 1000000000LL) - 4.0) < 1e-9,
+          "resumed 60 BPM clock advances one beat per second");
+
+    /* no-op apply does not bump epoch or re-anchor */
+    GlueClock same = c;
+    check(glue_clock_apply(path, GLUE_CLOCK_SET_BPM | GLUE_CLOCK_SET_SWING |
+                                  GLUE_CLOCK_SET_PLAYING,
+                           60.0, 0.25, 1, t4 + 2000000000LL, &c) == 0 &&
+          c.epoch == same.epoch && c.anchor_mono_ns == same.anchor_mono_ns &&
+          fabs(c.anchor_beat - same.anchor_beat) < 1e-9,
+          "re-applying identical settings is a no-op (epoch/anchor untouched)");
+
+    /* clamping; mimic defaults when only playing is set */
+    check(glue_clock_apply(path, GLUE_CLOCK_SET_BPM | GLUE_CLOCK_SET_SWING,
+                           9999.0, -3.0, 0, t4, &c) == 0 &&
+          c.bpm <= GLUE_CLOCK_BPM_MAX && c.bpm >= GLUE_CLOCK_BPM_MIN &&
+          c.swing >= 0.0 && c.swing <= GLUE_CLOCK_SWING_MAX,
+          "clock apply clamps out-of-range BPM/swing");
+
+    /* reader tracks create/disable/replace via periodic path re-stat */
+    char rpath[512];
+    snprintf(rpath, sizeof(rpath), "%s/reader.shared", dir);
+    setenv("HURURACK_CLOCK", rpath, 1);
+    GlueClockReader rdr;
+    GlueClock got;
+    check(glue_clock_reader_open(&rdr) == 0 &&
+          glue_clock_reader_read(&rdr, t0, &got) == 0,
+          "clock reader is inactive when the file is missing");
+    check(glue_clock_apply(rpath, GLUE_CLOCK_SET_BPM | GLUE_CLOCK_SET_PLAYING,
+                           100.0, 0.0, 1, t0, &c) == 0 &&
+          glue_clock_reader_read(&rdr, t0 + 300000000LL, &got) == 1 &&
+          got.bpm == 100.0 && got.playing == 1,
+          "clock reader attaches when the file appears");
+    glue_clock_disable(rpath);
+    check(glue_clock_reader_read(&rdr, t0 + 600000000LL, &got) == 0,
+          "clock reader goes inactive after disable/unlink");
+    check(glue_clock_apply(rpath, GLUE_CLOCK_SET_PLAYING, 0, 0, 1,
+                           t0 + 900000000LL, &c) == 0 &&
+          glue_clock_reader_read(&rdr, t0 + 1200000000LL, &got) == 1 &&
+          got.playing == 1 && got.bpm == GLUE_CLOCK_DEFAULT_BPM,
+          "clock reader re-attaches to a recreated clock file");
+    glue_clock_reader_close(&rdr);
+    glue_clock_disable(rpath);
+    unsetenv("HURURACK_CLOCK");
+
+    char rm[600];
+    snprintf(rm, sizeof(rm), "rm -rf '%s'", dir);
+    if (system(rm) != 0) { /* best effort */ }
 }
 
 /* DEFAULT_LOW/DEFAULT_HIGH are fractions of a bounded range; without both
@@ -93,6 +201,7 @@ static void reset_file(FILE *f)
 int main(void)
 {
     check_clock_profile();
+    check_transport_clock();
     check_ctrl_defaults();
     HrCatalog cat;
     char err[256] = "";
@@ -169,9 +278,35 @@ int main(void)
     check(r3.slot[1].n_ctrl == 1 && fabsf(r3.slot[1].ctrl_val[0] - 1.0f) < 1e-6f,
           "set value round-trips through the state file");
 
+    /* master transport settings persist as top-level tempo=/swing= lines */
+    check(r3.tempo == HR_TEMPO_DEFAULT && r3.swing == 0.0,
+          "default transport is 124 BPM with no swing");
+    check(!hr_transport_valid(19.0, 0.0) && !hr_transport_valid(301.0, 0.0) &&
+          !hr_transport_valid(120.0, -0.1) && !hr_transport_valid(120.0, 0.8) &&
+          !hr_transport_valid(NAN, 0.0),
+          "hr_transport_valid rejects out-of-range/non-finite BPM and swing");
+    check(hr_rack_set_transport(&r3, 128.5, 0.25) == 0 &&
+          hr_rack_set_transport(&r3, 0.0, 0.0) != 0 &&
+          r3.tempo == 128.5 && r3.swing == 0.25,
+          "hr_rack_set_transport accepts valid values, refuses invalid ones");
+    {
+        HrRack tr;
+        check(hr_rack_save(&r3) == 0 && hr_rack_load(&tr) == 0 &&
+              fabs(tr.tempo - 128.5) < 1e-9 && fabs(tr.swing - 0.25) < 1e-9,
+              "tempo/swing round-trip through rack.conf");
+    }
+    {
+        FILE *cf = fopen(path, "r");
+        char cbuf[4096] = "";
+        if (cf) { size_t n = fread(cbuf, 1, sizeof(cbuf) - 1, cf); cbuf[n] = 0; fclose(cf); }
+        check(strstr(cbuf, "tempo = 128.5") != NULL && strstr(cbuf, "swing = 0.25") != NULL,
+              "state file stores tempo = / swing = lines");
+    }
+
     /* hand-edited state: junk lines must not corrupt the rack */
     FILE *hf = fopen(path, "w");
-    fprintf(hf, "slot = hurusat_sat \"%s\"\ngenerator = 1\ncontrol = 0 nan\ncontrol = 0 0.25\ncontrol = 0 0.75\ncontrol = -2 9\ncontrol = 99 9\n",
+    fprintf(hf, "tempo = 99999\nswing = -1\ntempo = 120x\n"
+                "slot = hurusat_sat \"%s\"\ngenerator = 1\ncontrol = 0 nan\ncontrol = 0 0.25\ncontrol = 0 0.75\ncontrol = -2 9\ncontrol = 99 9\n",
             cat.item[has_hs].plugin);
     fprintf(hf, "slot = broken_no_path\ncontrol = 0 1\n");
     fclose(hf);
@@ -181,6 +316,8 @@ int main(void)
     check(hx.slot[0].n_ctrl == 1 && fabsf(hx.slot[0].ctrl_val[0] - 0.75f) < 1e-6f,
           "non-finite/negative/huge control lines are dropped; a duplicate index replaces");
     check(hx.slot[0].generator == 1, "generator = 1 line loads onto its slot");
+    check(hx.tempo == HR_TEMPO_DEFAULT && hx.swing == 0.0,
+          "hand-edited invalid tempo/swing values are ignored (defaults stay)");
 
     /* Known suite generators are inferred from the label when an older or
      * hand-written state file has no generator = 1 line: autodrums and

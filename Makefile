@@ -12,8 +12,8 @@ PREFIX    ?= $(HOME)/.local
 BINDIR    ?= $(PREFIX)/bin
 CONFDIR   ?= $(HOME)/.config/hururack
 
-SRC  = src/hururack_scan.c src/hururack_state.c src/hururack_emit.c
-HDRS = src/hururack_scan.h src/hururack_state.h src/hururack_emit.h src/ladspa_min.h
+SRC  = src/hururack_scan.c src/hururack_state.c src/hururack_emit.c src/glue_clock.c
+HDRS = src/hururack_scan.h src/hururack_state.h src/hururack_emit.h src/glue_clock.h src/ladspa_min.h
 
 ifeq ($(PW_HAVE),1)
 all: hururack tools/rack_check tools/pwset

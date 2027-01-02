@@ -240,6 +240,16 @@ RackModel::RackModel(QObject *parent, bool deferDevices)
     });
     m_livePoll.start();
 
+    // Master transport playing state lives in the shared runtime clock
+    // file; poll it cheaply so the transport button tracks `hururack-ctl
+    // play|stop` and external writers. Tempo/swing come from rack.conf.
+    if (glue_clock_reader_open(&m_clockReader) == 0)
+        m_clockReaderReady = true;
+    m_transportPoll.setInterval(100);
+    connect(&m_transportPoll, &QTimer::timeout,
+            this, &RackModel::refreshTransportClock);
+    m_transportPoll.start();
+
     // rack.conf is written by `hururack set` too (speechfit-gui's preset
     // path). Watch it and reload on external edits, so our own saves never
     // write a stale in-memory copy over them. hr_rack_save renames over the
@@ -273,6 +283,25 @@ RackModel::~RackModel()
 {
     flushSave();
     m_chainPoll.stop();
+    m_transportPoll.stop();
+    if (m_clockReaderReady) {
+        glue_clock_reader_close(&m_clockReader);
+        m_clockReaderReady = false;
+    }
+    if (m_transportProc) {
+        m_transportProc->disconnect(this);
+        if (m_transportProc->state() != QProcess::NotRunning) {
+            m_transportProc->kill();
+            m_transportProc->waitForFinished(500);
+        }
+    }
+    if (m_liveProc) {
+        m_liveProc->disconnect(this);
+        if (m_liveProc->state() != QProcess::NotRunning) {
+            m_liveProc->kill();
+            m_liveProc->waitForFinished(500);
+        }
+    }
     if (m_ctlProc) {
         m_ctlProc->disconnect(this);
         if (m_ctlProc->state() != QProcess::NotRunning) {
@@ -339,6 +368,13 @@ bool RackModel::syncPendingToDisk()
         m_rack.quantum = m_clockQuantum;
     else
         m_clockQuantum = m_rack.quantum;
+    {
+        const bool changed = !qFuzzyCompare(m_tempo + 1.0, m_rack.tempo + 1.0) ||
+                             !qFuzzyCompare(m_swing + 1.0, m_rack.swing + 1.0);
+        m_tempo = m_rack.tempo;
+        m_swing = m_rack.swing;
+        if (changed) emit transportChanged();
+    }
     m_diskHash = stateHash();
     if (m_pendingValid) {
         if (m_pendingSlot >= 0 && m_pendingSlot < m_rack.count
@@ -362,8 +398,33 @@ void RackModel::onStateFileEvent()
     reloadState();
 }
 
+// True when two snapshots describe the same rack: slots (label, plugin,
+// generator flag, controls) and the graph clock / transport settings. Used to
+// tell an *external* state edit from the app's own ctl action (tempo, swing,
+// rate, buffer) rewriting rack.conf with exactly what the model already holds
+// — only the former may clear undo/redo history.
+static bool sameRackState(const HrRack &a, const HrRack &b)
+{
+    if (a.count != b.count || a.rate != b.rate || a.quantum != b.quantum) return false;
+    if (!qFuzzyCompare(a.tempo + 1.0, b.tempo + 1.0)) return false;
+    if (!qFuzzyCompare(a.swing + 1.0, b.swing + 1.0)) return false;
+    for (int i = 0; i < a.count; ++i) {
+        const HrSlot &sa = a.slot[i];
+        const HrSlot &sb = b.slot[i];
+        if (strcmp(sa.label, sb.label) || strcmp(sa.plugin, sb.plugin)
+            || sa.generator != sb.generator || sa.n_ctrl != sb.n_ctrl)
+            return false;
+        for (int c = 0; c < sa.n_ctrl && c < HR_MAX_CTRL; ++c) {
+            if (sa.ctrl_idx[c] != sb.ctrl_idx[c]) return false;
+            if (!qFuzzyCompare(sa.ctrl_val[c] + 1.0f, sb.ctrl_val[c] + 1.0f)) return false;
+        }
+    }
+    return true;
+}
+
 void RackModel::reloadState()
 {
+    const HrRack before = m_rack;
     // syncPendingToDisk() already loaded the file into m_rack, applied the
     // staged clock halves and merged any pending tick; a second hr_rack_load
     // here would clobber the staged clock value with the stale disk copy.
@@ -371,10 +432,96 @@ void RackModel::reloadState()
         setStatus(QStringLiteral("cannot read the rack state file — check its permissions"));
     m_descCache.clear();
     m_liveCache = QVector<int>(HR_MAX_SLOTS, -1);
+    // A genuine external edit (hand edit, `hururack set` from speechfit-gui)
+    // starts a new history; undo/redo snapshots could otherwise restore state
+    // that predates it. The window's own transport/clock actions also rewrite
+    // rack.conf through the ctl, but with values this model already applied —
+    // that reload must keep the history or Ctrl+Z dies after a tempo nudge.
+    const bool external = !sameRackState(before, m_rack);
+    const bool hadHistory = !m_undo.isEmpty() || !m_redo.isEmpty();
+    if (external) {
+        m_undo.clear();
+        m_redo.clear();
+    }
+    if (external && hadHistory) emit undoChanged();
     buildMaps();
     emit slotsChanged();
     emit clockChanged();
+    emit transportChanged();
     armStateWatch();
+    refreshTransportClock();
+}
+
+void RackModel::pushUndo()
+{
+    if (m_inGesture && m_gesturePushed) return;
+    if (m_inGesture) m_gesturePushed = true;
+    m_undo.append(m_rack);
+    if (m_undo.size() > 64) m_undo.removeFirst();
+    m_redo.clear();
+    emit undoChanged();
+}
+
+void RackModel::beginGesture()
+{
+    m_inGesture = true;
+    m_gesturePushed = false;
+}
+
+void RackModel::endGesture()
+{
+    m_inGesture = false;
+    m_gesturePushed = false;
+}
+
+void RackModel::restoreSnapshot(const HrRack &snap, const QString &label)
+{
+    m_pendingValid = false;
+    m_savePending = false;
+    m_saveTimer.stop();
+    m_rack = snap;
+    m_tempo = m_rack.tempo;
+    m_swing = m_rack.swing;
+    m_descCache.clear();
+    m_liveCache = QVector<int>(HR_MAX_SLOTS, -1);
+    if (!m_demo && saveStateNow() != 0)
+        setStatus(QStringLiteral("could not write the rack state file"));
+    buildMaps();
+    emit slotsChanged();
+    emit clockChanged();
+    emit transportChanged();
+    if (m_demo) {
+        setStatus(label);
+        return;
+    }
+    if (m_chainOn) {
+        if (!m_dirty) { m_dirty = true; emit dirtyChanged(); }
+        setStatus(QStringLiteral("%1 — press 'apply (restart)' to update the chain").arg(label));
+    } else {
+        setStatus(label);
+    }
+}
+
+void RackModel::undo()
+{
+    if (m_inGesture) endGesture();
+    if (m_undo.isEmpty()) return;
+    m_redo.append(m_rack);
+    if (m_redo.size() > 64) m_redo.removeFirst();
+    const HrRack snap = m_undo.takeLast();
+    emit undoChanged();
+    restoreSnapshot(snap, QStringLiteral("undo"));
+}
+
+void RackModel::redo()
+{
+    if (m_inGesture) endGesture();
+    if (m_redo.isEmpty()) return;
+    m_undo.append(m_rack);
+    if (m_undo.size() > 64) m_undo.removeFirst();
+    const HrRack snap = m_redo.takeLast();
+    emit undoChanged();
+    restoreSnapshot(snap, QStringLiteral("redo"));
 }
 
 void RackModel::armStateWatch()
@@ -577,8 +724,15 @@ void RackModel::addPlugin(const QString &label, const QString &plugin)
         return;
     }
     refreshState();
+    if (m_rack.count >= HR_MAX_SLOTS) {
+        setStatus(QStringLiteral("rack is full (max %1 slots)").arg(HR_MAX_SLOTS));
+        return;
+    }
+    pushUndo();
     const int idx = hr_rack_add(&m_rack, &p, hr_rack_fs(&m_rack));
     if (idx < 0) {
+        if (!m_undo.isEmpty()) m_undo.removeLast();
+        emit undoChanged();
         setStatus(QStringLiteral("rack is full (max %1 slots)").arg(HR_MAX_SLOTS));
         return;
     }
@@ -603,6 +757,7 @@ void RackModel::removeSlot(int index)
         return;
     }
     const QString lbl = QString::fromLatin1(m_rack.slot[index].label);
+    pushUndo();
     hr_rack_remove(&m_rack, index);
     if (saveStateNow() != 0) {
         setStatus(QStringLiteral("could not write the rack state file"));
@@ -618,7 +773,16 @@ void RackModel::removeSlot(int index)
 void RackModel::moveSlot(int index, int dir)
 {
     refreshState();
+    if (index < 0 || index >= m_rack.count ||
+        index + dir < 0 || index + dir >= m_rack.count) {
+        buildMaps();
+        emit slotsChanged();
+        return;
+    }
+    pushUndo();
     if (hr_rack_move(&m_rack, index, dir) != 0) {
+        if (!m_undo.isEmpty()) m_undo.removeLast();
+        emit undoChanged();
         buildMaps();
         emit slotsChanged();
         return;
@@ -660,7 +824,13 @@ void RackModel::setControl(int slot, int ctrlIndex, double value)
             m_lastSaveMs = m_saveClock.elapsed();
         }
     }
-    if (hr_rack_set(&m_rack, slot, ctrlIndex, (float)value) != 0) return;
+    if (!std::isfinite(value) || ctrlIndex < 0) return;
+    pushUndo();
+    if (hr_rack_set(&m_rack, slot, ctrlIndex, (float)value) != 0) {
+        if (!m_undo.isEmpty()) m_undo.removeLast();
+        emit undoChanged();
+        return;
+    }
     m_pendingValid = true;
     m_pendingSlot = slot;
     m_pendingCtrl = ctrlIndex;
@@ -673,12 +843,142 @@ void RackModel::setControl(int slot, int ctrlIndex, double value)
     else
         buildMaps();
     emit slotsChanged();
-    if (m_chainOn) {
+    if (!m_chainOn) {
+        setStatus(QStringLiteral("edit stored (chain is off)"));
+        return;
+    }
+    // A restart in flight means the node is being torn down and rebuilt from
+    // rack.conf: the live send would land on a node that is going away (or
+    // fail on a missing one), so the per-slot Bypass path skips it too. The
+    // stored value is picked up by that restart anyway.
+    if (!m_demo && !m_chainBusy && !resolvePwset().isEmpty()) {
+        queueLiveControl(slot, ctrlIndex, value);
+        return;
+    }
+    if (!m_dirty) { m_dirty = true; emit dirtyChanged(); }
+    setStatus(m_chainBusy
+                  ? QStringLiteral("edit stored — a restart is in flight; apply (restart) will include it")
+                  : QStringLiteral("edit stored — apply to restart the chain with new values"));
+}
+
+// pwset is installed next to hururack-ctl (both BINDIR). Resolve it from the
+// ctl executable's directory rather than a bare PATH lookup so a real install
+// beats a stray PATH binary. A miss is re-tried at most every 2 s instead of
+// cached for the process lifetime: the window can start before `make install`,
+// and a helper that appears later must switch the live path on without a
+// restart.
+QString RackModel::resolvePwset()
+{
+    if (!m_pwsetPath.isEmpty()) return m_pwsetPath;
+    const qint64 now = m_saveClock.elapsed();
+    if (m_pwsetChecked && now - m_pwsetCheckMs < 2000) return m_pwsetPath;
+    m_pwsetChecked = true;
+    m_pwsetCheckMs = now;
+    const QString ctl = QStandardPaths::findExecutable(QStringLiteral("hururack-ctl"));
+    if (ctl.isEmpty()) return m_pwsetPath;
+    const QString cand = QFileInfo(ctl).absolutePath() + QStringLiteral("/pwset");
+    if (QFileInfo(cand).isExecutable()) m_pwsetPath = cand;
+    return m_pwsetPath;
+}
+
+void RackModel::queueLiveControl(int slot, int ctrlIndex, double value)
+{
+    const QVariantList ctrls = m_slots.value(slot).toMap().value(QStringLiteral("controls")).toList();
+    QString name;
+    bool isInt = false;
+    bool found = false;
+    for (const QVariant &cv : ctrls) {
+        const QVariantMap cm = cv.toMap();
+        if (cm.value(QStringLiteral("index")).toInt() == ctrlIndex) {
+            name = cm.value(QStringLiteral("name")).toString();
+            isInt = cm.value(QStringLiteral("isInt")).toBool();
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
         if (!m_dirty) { m_dirty = true; emit dirtyChanged(); }
         setStatus(QStringLiteral("edit stored — apply to restart the chain with new values"));
-    } else {
-        setStatus(QStringLiteral("edit stored (chain is off)"));
+        return;
     }
+    // One queued entry per control: a drag's later tick replaces the queued
+    // value for the same control, while a different control keeps its own
+    // entry — a second slider's final value is delayed, never dropped, and the
+    // per-control last-writer-wins rule is what makes a drag cheap.
+    bool replaced = false;
+    for (LiveUpdate &queued : m_liveQueue) {
+        if (queued.slot == slot && queued.name == name) {
+            queued.isInt = isInt;
+            queued.value = value;
+            replaced = true;
+            break;
+        }
+    }
+    if (!replaced)
+        m_liveQueue.append(LiveUpdate{slot, name, isInt, value});
+    setStatus(QStringLiteral("updating slot %1 %2 live…").arg(slot).arg(name));
+    startNextLiveControl();
+}
+
+void RackModel::startNextLiveControl()
+{
+    if (m_liveProc || m_liveQueue.isEmpty()) return;
+    const LiveUpdate want = m_liveQueue.takeFirst();
+    const int slot = want.slot;
+    const QString name = want.name;
+    const bool isInt = want.isInt;
+    const double value = want.value;
+    const QString pwset = resolvePwset();
+    if (pwset.isEmpty()) {
+        // Nothing can be sent right now: the stored value plus the dirty flag
+        // is the fallback, so drop the rest of the queue rather than replay it
+        // against a helper that may stay absent.
+        m_liveQueue.clear();
+        if (m_chainOn && !m_dirty) { m_dirty = true; emit dirtyChanged(); }
+        setStatus(QStringLiteral("live update helper missing — press 'apply (restart)' to apply the stored value"));
+        return;
+    }
+    QString send = isInt ? QString::number(qRound(value))
+                         : QString::number(value, 'g', 9);
+    if (!isInt && !send.contains(QLatin1Char('.')) && !send.contains(QLatin1Char('e'))
+        && !send.contains(QLatin1Char('E')))
+        send += QStringLiteral(".0");
+    const QString node = (m_inputRaw == QStringLiteral("system"))
+                             ? QStringLiteral("rack.sink") : QStringLiteral("rack.capture");
+    const QString key = QStringLiteral("s%1:%2").arg(slot).arg(name);
+    QProcess *p = new QProcess(this);
+    m_liveProc = p;
+    connect(p, &QProcess::errorOccurred, this, [this, p](QProcess::ProcessError err) {
+        if (err != QProcess::FailedToStart) return;
+        if (m_liveProc != p) { p->deleteLater(); return; }
+        m_liveProc = nullptr;
+        p->deleteLater();
+        // The helper vanished since it was resolved: forget the cached path so
+        // the next edit re-resolves instead of failing forever.
+        m_pwsetPath.clear();
+        m_pwsetChecked = false;
+        m_liveQueue.clear();
+        if (m_chainOn && !m_dirty) { m_dirty = true; emit dirtyChanged(); }
+        setStatus(QStringLiteral("live update failed — press 'apply (restart)' to apply the stored value"));
+    });
+    connect(p, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+            this, [this, p, slot, name](int rc, QProcess::ExitStatus status) {
+        if (m_liveProc != p) { p->deleteLater(); return; }
+        m_liveProc = nullptr;
+        const QString err = QString::fromLocal8Bit(p->readAllStandardError()).trimmed();
+        p->deleteLater();
+        if (status != QProcess::NormalExit || rc != 0) {
+            if (m_chainOn && !m_dirty) { m_dirty = true; emit dirtyChanged(); }
+            setStatus(err.isEmpty()
+                          ? QStringLiteral("live update failed — press 'apply (restart)' to apply the stored value")
+                          : QStringLiteral("%1 — press 'apply (restart)' to apply the stored value").arg(err));
+        } else {
+            setStatus(QStringLiteral("slot %1 %2 applied live (no restart)").arg(slot).arg(name));
+        }
+        startNextLiveControl();
+    });
+    armProcessTimeout(p, 1500);
+    p->start(pwset, QStringList{node, key, send});
 }
 
 void RackModel::setSlotBypass(int slot, bool on)
@@ -695,7 +995,12 @@ void RackModel::setSlotBypass(int slot, bool on)
     // hand edit) that reordered/replaced slots would give a stale index.
     const int idx = slotMap(slot).value(QStringLiteral("bypassIndex"), -1).toInt();
     if (idx < 0) return;
-    if (hr_rack_set(&m_rack, slot, idx, on ? 1.0f : 0.0f) != 0) return;
+    pushUndo();
+    if (hr_rack_set(&m_rack, slot, idx, on ? 1.0f : 0.0f) != 0) {
+        if (!m_undo.isEmpty()) m_undo.removeLast();
+        emit undoChanged();
+        return;
+    }
     // rack.conf is the source of truth for the next restart, so persist the
     // single value right away (no slider throttle) before attempting the
     // live send. A failed live send then still applies on the next apply.
@@ -820,6 +1125,149 @@ void RackModel::setClockQuantum(int quantum)
                ? QStringLiteral("pinning buffer — PipeWire restarts, audio drops ~2 s…")
                : QStringLiteral("storing buffer (chain off)…"),
            QStringList{quantum == 0 ? QStringLiteral("auto") : QString::number(quantum)});
+}
+
+void RackModel::refreshTransportClock()
+{
+    if (m_demo) return;
+    bool nowPlaying = false;
+    if (m_clockReaderReady) {
+        GlueClock clk;
+        if (glue_clock_reader_read(&m_clockReader, glue_clock_mono_ns(), &clk))
+            nowPlaying = clk.playing != 0;
+    }
+    if (nowPlaying != m_playing) {
+        m_playing = nowPlaying;
+        emit transportChanged();
+    }
+}
+
+void RackModel::runTransportCtl(const QString &action, const QStringList &args,
+                                const QString &busyText)
+{
+    if (m_demo) return; // demo window: memory only, never the session
+    if (m_transportProc) {
+        // Coalesce rapid clicks: the newest request wins after this one.
+        m_transportPendingAction = action;
+        m_transportPendingArgs = args;
+        m_transportPendingBusy = busyText;
+        return;
+    }
+    setStatus(busyText);
+    QProcess *p = new QProcess(this);
+    m_transportProc = p;
+    connect(p, &QProcess::errorOccurred, this, [this, p](QProcess::ProcessError err) {
+        if (err != QProcess::FailedToStart) return;
+        if (m_transportProc != p) { p->deleteLater(); return; }
+        m_transportProc = nullptr;
+        m_transportPendingAction.clear();
+        m_transportPendingArgs.clear();
+        reloadState();
+        refreshTransportClock();
+        setStatus(QStringLiteral("hururack-ctl is not available (install it with 'make install')"));
+        p->deleteLater();
+    });
+    connect(p, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+            this, [this, p](int rc, QProcess::ExitStatus status) {
+        if (m_transportProc != p) { p->deleteLater(); return; }
+        m_transportProc = nullptr;
+        const QString out = QString::fromLocal8Bit(p->readAllStandardOutput()).trimmed();
+        const QString err = QString::fromLocal8Bit(p->readAllStandardError()).trimmed();
+        p->deleteLater();
+        if (status != QProcess::NormalExit || rc != 0) {
+            m_transportPendingAction.clear();
+            m_transportPendingArgs.clear();
+            reloadState();
+            refreshTransportClock();
+            setStatus(err.isEmpty()
+                          ? QStringLiteral("hururack-ctl transport failed (rc %1)").arg(rc)
+                          : err);
+            return;
+        }
+        const QStringList lines = out.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        setStatus(lines.isEmpty() ? QStringLiteral("transport updated")
+                                  : lines.last().trimmed());
+        refreshTransportClock();
+        if (!m_transportPendingAction.isEmpty()) {
+            const QString action = m_transportPendingAction;
+            const QStringList args = m_transportPendingArgs;
+            const QString busy = m_transportPendingBusy;
+            m_transportPendingAction.clear();
+            m_transportPendingArgs.clear();
+            m_transportPendingBusy.clear();
+            runTransportCtl(action, args, busy);
+        }
+    });
+    armProcessTimeout(p, 8000);
+    p->start(QStringLiteral("hururack-ctl"), QStringList{action} + args);
+}
+
+void RackModel::setTempo(double bpm)
+{
+    if (!std::isfinite(bpm)) return;
+    bpm = qBound(HR_TEMPO_MIN, bpm, HR_TEMPO_MAX);
+    if (qFuzzyCompare(m_tempo + 1.0, bpm + 1.0)) return;
+    if (m_demo) {
+        m_tempo = bpm;
+        emit transportChanged();
+        return;
+    }
+    flushSave();
+    refreshState();
+    m_rack.tempo = bpm;
+    m_tempo = bpm;
+    emit transportChanged();
+    const QString arg = QString::number(bpm, 'g', 9);
+    runTransportCtl(QStringLiteral("tempo"), QStringList{arg},
+                    QStringLiteral("setting tempo %1 BPM…").arg(arg));
+}
+
+void RackModel::nudgeTempo(double delta)
+{
+    setTempo(m_tempo + delta);
+}
+
+void RackModel::setSwing(double swing)
+{
+    if (!std::isfinite(swing)) return;
+    swing = qBound(0.0, swing, HR_SWING_MAX);
+    if (qFuzzyCompare(m_swing + 1.0, swing + 1.0)) return;
+    if (m_demo) {
+        m_swing = swing;
+        emit transportChanged();
+        return;
+    }
+    flushSave();
+    refreshState();
+    m_rack.swing = swing;
+    m_swing = swing;
+    emit transportChanged();
+    const QString arg = QString::number(swing, 'g', 9);
+    runTransportCtl(QStringLiteral("swing"), QStringList{arg},
+                    QStringLiteral("setting swing %1…").arg(arg));
+}
+
+void RackModel::nudgeSwing(double delta)
+{
+    const double next = std::round((m_swing + delta) * 100.0) / 100.0;
+    setSwing(next);
+}
+
+void RackModel::toggleTransport()
+{
+    const bool target = !m_playing;
+    if (m_demo) {
+        m_playing = target;
+        emit transportChanged();
+        return;
+    }
+    flushSave();
+    refreshState();
+    m_playing = target;
+    emit transportChanged();
+    runTransportCtl(target ? QStringLiteral("play") : QStringLiteral("stop"), {},
+                    target ? QStringLiteral("starting transport…")
+                           : QStringLiteral("stopping transport…"));
 }
 
 void RackModel::refreshDevices()
@@ -1128,8 +1576,17 @@ void RackModel::demoSeed()
     m_clockQuantum = 256;
     m_clockRateStaged = false;
     m_clockQuantumStaged = false;
+    m_undo.clear();
+    m_redo.clear();
+    m_inGesture = false;
+    m_gesturePushed = false;
+    emit undoChanged();
     m_rack.rate = 48000;
     m_rack.quantum = 256;
+    // The demo's transport lives in the state snapshot too: undo/redo restores
+    // HrRack and would otherwise show 0 BPM / 0 % swing after the first undo.
+    m_rack.tempo = HR_TEMPO_DEFAULT;
+    m_rack.swing = 0.0;
     m_clockLive = true;
     HrCatalog cat;
     char err[256] = "";
@@ -1144,6 +1601,10 @@ void RackModel::demoSeed()
     emit clockChanged();
     m_chainOn = true;
     emit chainChanged();
+    m_tempo = HR_TEMPO_DEFAULT;
+    m_swing = 0.0;
+    m_playing = true;
+    emit transportChanged();
     seedDemoDevices();
     m_status = QStringLiteral("demo rack — state file untouched");
     emit statusChanged();

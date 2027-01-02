@@ -7,17 +7,39 @@ ApplicationWindow {
     id: win
     width: 1080
     height: 700
-    minimumWidth: 900
-    minimumHeight: 480
+    minimumWidth: 480
+    minimumHeight: 180
     visible: true
     title: "hururack — " + rack.slotCount + " slot" + (rack.slotCount === 1 ? "" : "s")
     color: theme.background
+
+    property bool helpVisible: false
+    // Tiling density tiers (like omarchy-rack): full studio window, compact
+    // narrow tile, micro strip, and a slim transport bar for short tiles.
+    readonly property string tier: {
+        if (width >= 900 && height >= 480) return "full"
+        if (width >= 540 && height < 240) return "bar"
+        if (width < 600) return "micro"
+        return "compact"
+    }
 
     function fmtVal(c) {
         if (c.isInt) return Math.round(c.value).toString()
         const span = c.hi - c.lo
         return span >= 100 ? c.value.toFixed(0) : c.value.toFixed(2)
     }
+
+    // Master transport & editing keyboard shortcuts (same keys as omarchy-rack).
+    Shortcut { sequence: "Space"; context: Qt.ApplicationShortcut; onActivated: rack.toggleTransport() }
+    Shortcut { sequence: "["; context: Qt.ApplicationShortcut; onActivated: rack.nudgeTempo(-1) }
+    Shortcut { sequence: "]"; context: Qt.ApplicationShortcut; onActivated: rack.nudgeTempo(1) }
+    Shortcut { sequence: "{"; context: Qt.ApplicationShortcut; onActivated: rack.nudgeTempo(-5) }
+    Shortcut { sequence: "}"; context: Qt.ApplicationShortcut; onActivated: rack.nudgeTempo(5) }
+    Shortcut { sequences: [StandardKey.Undo]; context: Qt.ApplicationShortcut; onActivated: rack.undo() }
+    Shortcut { sequences: [StandardKey.Redo]; context: Qt.ApplicationShortcut; onActivated: rack.redo() }
+    Shortcut { sequence: "Ctrl+Y"; context: Qt.ApplicationShortcut; onActivated: rack.redo() }
+    Shortcut { sequence: "?"; context: Qt.ApplicationShortcut; onActivated: win.helpVisible = !win.helpVisible }
+    Shortcut { sequence: "Escape"; context: Qt.ApplicationShortcut; onActivated: win.helpVisible = false }
 
     // Clock profile presets (0 = auto). The ComboBoxes bind currentIndex to
     // the model's values through a Binding object (the widget would otherwise
@@ -63,6 +85,7 @@ ApplicationWindow {
 
         // ---------------- header ----------------
         Rectangle {
+            objectName: "header"
             Layout.fillWidth: true
             Layout.preferredHeight: 52
             color: theme.darkerBackground
@@ -80,10 +103,96 @@ ApplicationWindow {
                     color: theme.accent
                 }
                 Text {
-                    text: "input → slots in order → output"
+                    visible: win.tier === "full"
+                    text: "input → slots → output"
                     font.family: theme.fontFamily
                     font.pixelSize: 11
                     color: theme.muted
+                }
+                // Master transport shared with generator slots (autodrums,
+                // hurukey arp): play/stop + tempo/swing. No restart.
+                Rectangle {
+                    objectName: "playButton"
+                    Layout.preferredWidth: 78; Layout.preferredHeight: 28; radius: 3
+                    color: rack.playing ? theme.green : theme.accent
+                    Text {
+                        anchors.centerIn: parent
+                        text: rack.playing ? "■ stop" : "▶ play"
+                        font.family: theme.fontFamily
+                        font.pixelSize: 11
+                        font.weight: Font.Bold
+                        color: theme.darkBackground
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: rack.toggleTransport()
+                    }
+                }
+                Rectangle {
+                    objectName: "tempoDown"
+                    Layout.preferredWidth: 24; Layout.preferredHeight: 28; radius: 3
+                    color: theme.lighterBackground
+                    Text { anchors.centerIn: parent; text: "−"; font.pixelSize: 14; color: theme.foreground }
+                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: rack.nudgeTempo(-1) }
+                }
+                Text {
+                    objectName: "tempoText"
+                    Layout.preferredWidth: 62
+                    horizontalAlignment: Text.AlignHCenter
+                    text: Math.round(rack.tempo) + " BPM"
+                    font.family: "monospace"
+                    font.pixelSize: 12
+                    color: theme.brightForeground
+                }
+                Rectangle {
+                    objectName: "tempoUp"
+                    Layout.preferredWidth: 24; Layout.preferredHeight: 28; radius: 3
+                    color: theme.lighterBackground
+                    Text { anchors.centerIn: parent; text: "+"; font.pixelSize: 14; color: theme.foreground }
+                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: rack.nudgeTempo(1) }
+                }
+                Rectangle {
+                    objectName: "swingDown"
+                    visible: win.tier === "full" || win.tier === "compact"
+                    Layout.preferredWidth: 24; Layout.preferredHeight: 28; radius: 3
+                    color: theme.lighterBackground
+                    Text { anchors.centerIn: parent; text: "−"; font.pixelSize: 14; color: theme.foreground }
+                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: rack.nudgeSwing(-0.05) }
+                }
+                Text {
+                    objectName: "swingText"
+                    visible: win.tier === "full" || win.tier === "compact"
+                    Layout.preferredWidth: 74
+                    horizontalAlignment: Text.AlignHCenter
+                    text: "swing " + Math.round(rack.swing * 100) + "%"
+                    font.family: "monospace"
+                    font.pixelSize: 12
+                    color: theme.brightForeground
+                }
+                Rectangle {
+                    objectName: "swingUp"
+                    visible: win.tier === "full" || win.tier === "compact"
+                    Layout.preferredWidth: 24; Layout.preferredHeight: 28; radius: 3
+                    color: theme.lighterBackground
+                    Text { anchors.centerIn: parent; text: "+"; font.pixelSize: 14; color: theme.foreground }
+                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: rack.nudgeSwing(0.05) }
+                }
+                Rectangle {
+                    objectName: "undoButton"
+                    visible: rack.canUndo
+                    Layout.preferredWidth: 28; Layout.preferredHeight: 28; radius: 3
+                    color: theme.lighterBackground
+                    Text { anchors.centerIn: parent; text: "↶"; font.pixelSize: 15; color: theme.foreground }
+                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: rack.undo() }
+                }
+                Rectangle {
+                    objectName: "redoButton"
+                    visible: rack.canRedo
+                    Layout.preferredWidth: 28; Layout.preferredHeight: 28; radius: 3
+                    color: theme.lighterBackground
+                    Text { anchors.centerIn: parent; text: "↷"; font.pixelSize: 15; color: theme.foreground }
+                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: rack.redo() }
                 }
                 Item { Layout.fillWidth: true }
                 Text {
@@ -97,6 +206,8 @@ ApplicationWindow {
 
         // ---------------- add bar ----------------
         Rectangle {
+            objectName: "addBar"
+            visible: win.tier !== "bar"
             Layout.fillWidth: true
             Layout.preferredHeight: 50
             color: theme.background
@@ -116,7 +227,7 @@ ApplicationWindow {
                 ComboBox {
                     id: addPicker
                     objectName: "addPicker"
-                    Layout.preferredWidth: 420
+                    Layout.preferredWidth: Math.min(420, Math.max(150, win.width - 260))
                     Layout.preferredHeight: 28
                     model: rack.available
                     textRole: "label"
@@ -174,6 +285,7 @@ ApplicationWindow {
                     }
                 }
                 Text {
+                    visible: win.tier !== "micro"
                     text: "↑ ↓ reorder · bypass per slot · sliders where shown"
                     font.family: theme.fontFamily
                     font.pixelSize: 11
@@ -188,6 +300,7 @@ ApplicationWindow {
         ListView {
             id: slotList
             objectName: "slotList"
+            visible: win.tier !== "bar"
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.margins: 8
@@ -383,6 +496,10 @@ ApplicationWindow {
                                 to: 1
                                 stepSize: ctrl.isInt ? 1 / Math.max(1, ctrl.hi - ctrl.lo) : 0.001
                                 value: frac
+                                onPressedChanged: {
+                                    if (pressed) rack.beginGesture()
+                                    else rack.endGesture()
+                                }
                                 onMoved: {
                                     let v = ctrl.isLog
                                         ? ctrl.lo * Math.pow(ctrl.hi / ctrl.lo, value)
@@ -406,8 +523,9 @@ ApplicationWindow {
 
         // ---------------- footer ----------------
         Rectangle {
+            objectName: "footer"
             Layout.fillWidth: true
-            Layout.preferredHeight: 68
+            Layout.preferredHeight: win.tier === "bar" ? 36 : 68
             color: theme.darkerBackground
             border.color: theme.lighterBackground
             border.width: 1
@@ -417,6 +535,7 @@ ApplicationWindow {
 
                 // ---------------- device row ----------------
                 RowLayout {
+                    visible: win.tier !== "bar"
                     Layout.fillWidth: true
                     Layout.preferredHeight: 32
                     Layout.leftMargin: 12
@@ -431,7 +550,7 @@ ApplicationWindow {
                     ComboBox {
                         id: inputPicker
                         objectName: "inputPicker"
-                        Layout.preferredWidth: 250
+                        Layout.preferredWidth: win.width < 760 ? 130 : 250
                         model: rack.inputLabels
                         delegate: PickerDelegate { control: inputPicker }
                         // The widget writes currentIndex itself on activation,
@@ -485,7 +604,7 @@ ApplicationWindow {
                     ComboBox {
                         id: outputPicker
                         objectName: "outputPicker"
-                        Layout.preferredWidth: 250
+                        Layout.preferredWidth: win.width < 760 ? 130 : 250
                         model: rack.outputLabels
                         delegate: PickerDelegate { control: outputPicker }
                         Binding {
@@ -543,6 +662,7 @@ ApplicationWindow {
                         }
                     }
                     Text {
+                        visible: win.tier === "full"
                         text: "rate"
                         font.family: theme.fontFamily
                         font.pixelSize: 11
@@ -551,6 +671,7 @@ ApplicationWindow {
                     ComboBox {
                         id: ratePicker
                         objectName: "ratePicker"
+                        visible: win.tier === "full"
                         Layout.preferredWidth: 118
                         model: win.clockRateLabels
                         delegate: PickerDelegate { control: ratePicker }
@@ -592,6 +713,7 @@ ApplicationWindow {
                         }
                     }
                     Text {
+                        visible: win.tier === "full"
                         text: "buffer"
                         font.family: theme.fontFamily
                         font.pixelSize: 11
@@ -600,6 +722,7 @@ ApplicationWindow {
                     ComboBox {
                         id: bufferPicker
                         objectName: "bufferPicker"
+                        visible: win.tier === "full"
                         Layout.preferredWidth: 118
                         model: win.bufferLabels
                         delegate: PickerDelegate { control: bufferPicker }
@@ -730,8 +853,91 @@ ApplicationWindow {
                     font.family: theme.fontFamily
                     font.pixelSize: 11
                     color: theme.muted
-                    Layout.maximumWidth: 520
+                    Layout.maximumWidth: win.width < 760 ? 200 : 520
                 }
+                }
+            }
+        }
+    }
+
+    // Keyboard shortcuts overlay (? toggles, Esc / click closes).
+    Rectangle {
+        objectName: "helpOverlay"
+        anchors.fill: parent
+        visible: win.helpVisible
+        z: 100
+        color: "#cc000000"
+        MouseArea {
+            anchors.fill: parent
+            onClicked: win.helpVisible = false
+        }
+        Rectangle {
+            anchors.centerIn: parent
+            width: Math.min(parent.width - 28, 520)
+            height: Math.min(parent.height - 28, 390)
+            radius: 4
+            color: theme.darkBackground
+            border.width: 2
+            border.color: theme.accent
+            ColumnLayout {
+                anchors.fill: parent
+                anchors.margins: 18
+                spacing: 8
+                RowLayout {
+                    Layout.fillWidth: true
+                    Text {
+                        Layout.fillWidth: true
+                        text: "Keyboard Shortcuts"
+                        color: theme.brightForeground
+                        font.family: theme.fontFamily
+                        font.pixelSize: 16
+                        font.bold: true
+                    }
+                    Text {
+                        text: "Esc / ?"
+                        color: theme.accent
+                        font.family: "monospace"
+                        font.pixelSize: 11
+                    }
+                }
+                Rectangle { Layout.fillWidth: true; height: 1; color: theme.lighterBackground }
+                GridLayout {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    columns: 2
+                    columnSpacing: 16
+                    rowSpacing: 6
+                    Repeater {
+                        model: [
+                            { k: "Space", d: "Play / stop master transport" },
+                            { k: "[ / ] · { / }", d: "Tempo −1/+1 or −5/+5 BPM" },
+                            { k: "Ctrl+Z / Ctrl+Shift+Z", d: "Undo / redo" },
+                            { k: "Ctrl+Y", d: "Redo" },
+                            { k: "?", d: "Show / hide shortcuts" },
+                            { k: "Esc", d: "Close shortcuts" }
+                        ]
+                        RowLayout {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            spacing: 8
+                            Text {
+                                Layout.preferredWidth: 150
+                                text: modelData.k
+                                color: theme.accent
+                                font.family: "monospace"
+                                font.pixelSize: 11
+                                font.bold: true
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                text: modelData.d
+                                color: theme.foreground
+                                font.family: theme.fontFamily
+                                font.pixelSize: 11
+                                elide: Text.ElideRight
+                            }
+                        }
+                    }
                 }
             }
         }

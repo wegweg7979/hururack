@@ -13,6 +13,7 @@
 #include <QVariantMap>
 #include <QVector>
 
+#include "glue_clock.h"
 #include "hururack_state.h"
 
 // The rack window's model: the ordered slot list from the rack state file,
@@ -38,6 +39,12 @@ class RackModel : public QObject
     Q_PROPERTY(int clockRate READ clockRate NOTIFY clockChanged)
     Q_PROPERTY(int clockQuantum READ clockQuantum NOTIFY clockChanged)
     Q_PROPERTY(bool clockLive READ clockLive NOTIFY clockChanged)
+    // Master musical transport shared with generator slots (glue_clock.h).
+    Q_PROPERTY(double tempo READ tempo NOTIFY transportChanged)
+    Q_PROPERTY(double swing READ swing NOTIFY transportChanged)
+    Q_PROPERTY(bool playing READ playing NOTIFY transportChanged)
+    Q_PROPERTY(bool canUndo READ canUndo NOTIFY undoChanged)
+    Q_PROPERTY(bool canRedo READ canRedo NOTIFY undoChanged)
     Q_PROPERTY(QString status READ status WRITE setStatus NOTIFY statusChanged)
 
 public:
@@ -77,6 +84,11 @@ public:
     int clockRate() const { return m_clockRate; }
     int clockQuantum() const { return m_clockQuantum; }
     bool clockLive() const { return m_clockLive; }
+    double tempo() const { return m_tempo; }
+    double swing() const { return m_swing; }
+    bool playing() const { return m_playing; }
+    bool canUndo() const { return !m_undo.isEmpty(); }
+    bool canRedo() const { return !m_redo.isEmpty(); }
     QString status() const { return m_status; }
     void setStatus(const QString &s);
 
@@ -99,6 +111,19 @@ public:
     // which stores the profile and restarts only when the chain is live.
     Q_INVOKABLE void setClockRate(int rate);
     Q_INVOKABLE void setClockQuantum(int quantum);
+    // Master transport: tempo/swing persist in rack.conf and update the
+    // shared clock live; play/stop toggles the transport. No PipeWire restart.
+    Q_INVOKABLE void toggleTransport();
+    Q_INVOKABLE void setTempo(double bpm);
+    Q_INVOKABLE void nudgeTempo(double delta);
+    Q_INVOKABLE void setSwing(double swing);
+    Q_INVOKABLE void nudgeSwing(double delta);
+    // Undo/redo of slot/control edits; beginGesture/endGesture coalesce a
+    // slider drag into one history entry.
+    Q_INVOKABLE void undo();
+    Q_INVOKABLE void redo();
+    Q_INVOKABLE void beginGesture();
+    Q_INVOKABLE void endGesture();
     Q_INVOKABLE void refreshDevices();
     Q_INVOKABLE void openEditor(int slot);
     Q_INVOKABLE void reloadState();
@@ -128,6 +153,8 @@ signals:
     void chainChanged();
     void devicesChanged();
     void clockChanged();
+    void transportChanged();
+    void undoChanged();
     void dirtyChanged();
     void statusChanged();
 
@@ -137,6 +164,14 @@ private:
     void runCtl(const QString &action, const QString &busyText,
                 const QStringList &args = {});
     void finishCtl(QProcess *p, int rc, const QString &action);
+    void runTransportCtl(const QString &action, const QStringList &args,
+                         const QString &busyText);
+    void refreshTransportClock();
+    QString resolvePwset();
+    void queueLiveControl(int slot, int ctrlIndex, double value);
+    void startNextLiveControl();
+    void pushUndo();
+    void restoreSnapshot(const HrRack &snap, const QString &label);
     QByteArray stateHash() const;
     int saveStateNow();
     bool syncPendingToDisk();
@@ -186,6 +221,44 @@ private:
     int m_clockRate = 0;
     int m_clockQuantum = 0;
     bool m_clockLive = false;
+
+    // Master transport state: tempo/swing from rack.conf, playing polled
+    // from the shared runtime clock file (glue_clock_reader_*).
+    double m_tempo = HR_TEMPO_DEFAULT;
+    double m_swing = 0.0;
+    bool m_playing = false;
+    GlueClockReader m_clockReader {};
+    bool m_clockReaderReady = false;
+    QTimer m_transportPoll;
+    QProcess *m_transportProc = nullptr;
+    QString m_transportPendingAction;
+    QStringList m_transportPendingArgs;
+    QString m_transportPendingBusy;
+
+    // Generic live control updates (pwset next to hururack-ctl): one
+    // in-flight process plus a queue of pending updates — one entry per
+    // control (a newer value for the same control replaces the queued one,
+    // a different control keeps its own slot), so a second slider's value is
+    // never dropped, just delayed.
+    struct LiveUpdate {
+        int slot = -1;
+        QString name;
+        bool isInt = false;
+        double value = 0.0;
+    };
+    QString m_pwsetPath;
+    bool m_pwsetChecked = false;
+    qint64 m_pwsetCheckMs = -100000; // re-resolve a missing helper after a while
+    QProcess *m_liveProc = nullptr;
+    QVector<LiveUpdate> m_liveQueue;
+
+    // Undo/redo snapshots of the rack state (slots, controls, tempo/swing,
+    // graph clock profile); capped like omarchy-rack's 64-entry stack.
+    QVector<HrRack> m_undo;
+    QVector<HrRack> m_redo;
+    bool m_inGesture = false;
+    bool m_gesturePushed = false;
+
 
     // Control edits save throttled (first edit immediate, then at most
     // every 200 ms with a trailing flush), not once per slider pixel.

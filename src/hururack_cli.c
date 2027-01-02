@@ -21,6 +21,7 @@
 
 #define HURURACK_VERSION "0.2.0" /* keep in sync with CMakeLists.txt */
 
+#include "glue_clock.h"
 #include "hururack_emit.h"
 #include "hururack_scan.h"
 #include "hururack_state.h"
@@ -36,6 +37,7 @@ static void usage(FILE *out)
         "  --list                        list rack slots in chain order\n"
         "  --slot-of LABEL               print the slot index of LABEL (exit 1 if absent)\n"
         "  --describe N                  slot N with its controls, ranges and values\n"
+        "  --resolve-control N CTRL VALUE  print clamped control name/value/kind (read-only)\n"
         "  init                          create the default rack (hurusat + flexeq)\n"
         "  add LABEL [--plugin PATH] [--generator]\n"
         "                                append a slot with default controls\n"
@@ -45,6 +47,10 @@ static void usage(FILE *out)
         "  --clock-profile                 print rate=<Hz|0> quantum=<frames|0> (0 = auto)\n"
         "  --set-clock RATE QUANTUM        store the clock profile (0 = auto; see hururack-ctl rate|buffer)\n"
         "  --emit-clock-conf              print the owned 90-hururack-clock.conf (exit 1 = auto/auto)\n"
+        "  --transport                    print bpm= swing= playing= of the master transport\n"
+        "  --set-transport [--bpm N] [--swing S] [--play|--stop]\n"
+        "                                store/apply master transport (shared with generators)\n"
+        "  --disable-transport           stop and remove the shared transport clock)\n"
         "  --version                     print the version\n"
         "State file: $HURURACK_RACK or $XDG_CONFIG_HOME/hururack/rack.conf\n"
         "Latency: $HURURACK_LATENCY=FRAMES (node.latency request, default 256, "
@@ -82,6 +88,135 @@ static int parse_value_arg(const char *s, float *out)
     if (!end || end == s || *end) return -1;
     if (!isfinite(v)) return -1;
     *out = v;
+    return 0;
+}
+
+static int parse_double_arg(const char *s, double *out)
+{
+    if (!s || !*s) return -1;
+    errno = 0;
+    char *end = NULL;
+    double v = strtod(s, &end);
+    if (!end || end == s || *end) return -1;
+    if (!isfinite(v)) return -1;
+    *out = v;
+    return 0;
+}
+
+/* Live transport state: active clock file wins for `playing`; stored tempo
+ * and swing always come from rack.conf. */
+static int transport_state(int *playing)
+{
+    GlueClock clk;
+    int live = 0;
+    char path[512];
+    *playing = 0;
+    if (glue_clock_default_path(path, sizeof(path)) != 0) return 0;
+    GlueClockShared *sh = glue_clock_open(path, 0);
+    if (sh) {
+        if (glue_clock_read(sh, &clk) && clk.active) {
+            *playing = clk.playing ? 1 : 0;
+            live = 1;
+        }
+        glue_clock_close(sh);
+    }
+    return live;
+}
+
+static void print_transport(const HrRack *r)
+{
+    int playing = 0;
+    transport_state(&playing);
+    printf("bpm=%.9g swing=%.9g playing=%d\n", r->tempo, r->swing, playing);
+}
+
+static int cmd_set_transport(HrRack *r, int argc, char **argv)
+{
+    int bpm_set = 0, swing_set = 0, play_set = 0, playing = 0;
+    double bpm = r->tempo, swing = r->swing;
+    for (int i = 0; i < argc; ++i) {
+        if (!strcmp(argv[i], "--bpm")) {
+            if (i + 1 >= argc || parse_double_arg(argv[++i], &bpm) != 0 ||
+                !hr_transport_valid(bpm, 0.0)) {
+                fprintf(stderr, "hururack: --bpm needs a number in %.0f..%.0f\n",
+                        HR_TEMPO_MIN, HR_TEMPO_MAX);
+                return 2;
+            }
+            bpm_set = 1;
+        } else if (!strcmp(argv[i], "--swing")) {
+            if (i + 1 >= argc || parse_double_arg(argv[++i], &swing) != 0 ||
+                !hr_transport_valid(HR_TEMPO_DEFAULT, swing)) {
+                fprintf(stderr, "hururack: --swing needs a number in 0..%.2f\n",
+                        HR_SWING_MAX);
+                return 2;
+            }
+            swing_set = 1;
+        } else if (!strcmp(argv[i], "--play")) {
+            play_set = 1;
+            playing = 1;
+        } else if (!strcmp(argv[i], "--stop")) {
+            play_set = 1;
+            playing = 0;
+        } else {
+            fprintf(stderr, "hururack: --set-transport: unexpected argument '%s'\n",
+                    argv[i]);
+            return 2;
+        }
+    }
+    if (!bpm_set && !swing_set && !play_set) {
+        fprintf(stderr, "hururack: --set-transport needs --bpm, --swing, --play or --stop\n");
+        return 2;
+    }
+    if (hr_rack_set_transport(r, bpm, swing) != 0) {
+        fprintf(stderr, "hururack: invalid transport settings\n");
+        return 2;
+    }
+    if (hr_rack_save(r) != 0) {
+        fprintf(stderr, "hururack: could not save rack state\n");
+        return 1;
+    }
+
+    char path[512];
+    if (glue_clock_default_path(path, sizeof(path)) != 0) {
+        if (play_set && playing) {
+            fprintf(stderr, "hururack: no runtime directory for the shared transport clock\n");
+            return 1;
+        }
+        print_transport(r);
+        return 0;
+    }
+
+    int clock_active = 0;
+    {
+        GlueClockShared *sh = glue_clock_open(path, 0);
+        if (sh) {
+            GlueClock clk;
+            if (glue_clock_read(sh, &clk) && clk.active) clock_active = 1;
+            glue_clock_close(sh);
+        }
+    }
+    if (play_set || clock_active) {
+        /* Starting creates/activates the clock; tempo/swing edits apply live
+         * only when a clock already exists (a stopped-standalone plugin must
+         * not be silenced just because the rack stored a tempo).  --stop on
+         * an absent clock is a no-op. */
+        unsigned flags = 0;
+        int want_playing = playing;
+        if (clock_active || playing) {
+            flags |= GLUE_CLOCK_SET_BPM | GLUE_CLOCK_SET_SWING;
+            if (play_set) flags |= GLUE_CLOCK_SET_PLAYING;
+            else want_playing = 0; /* unused: PLAYING flag not set */
+        }
+        if (flags) {
+            GlueClock out;
+            if (glue_clock_apply(path, flags, r->tempo, r->swing, want_playing,
+                                 glue_clock_mono_ns(), &out) != 0) {
+                fprintf(stderr, "hururack: could not update the shared transport clock\n");
+                return 1;
+            }
+        }
+    }
+    print_transport(r);
     return 0;
 }
 
@@ -296,6 +431,47 @@ static int cmd_set(HrRack *r, int n, char **args, int nargs, int fs)
     return 0;
 }
 
+/* Read-only control resolver for live updates: takes the same slot/control/
+ * value arguments as `set`, clamps exactly like `set`, and prints the
+ * canonical control name, clamped value and integer kind without touching
+ * rack.conf.  hururack-ctl set-live uses this to drive pwset. */
+static int cmd_resolve_control(const HrRack *r, int n, const char *ctrl_arg,
+                               const char *val_arg)
+{
+    if (n < 0 || n >= r->count) {
+        fprintf(stderr, "hururack: no slot %d\n", n);
+        return 1;
+    }
+    const HrSlot *s = &r->slot[n];
+    HrPlugin p;
+    char err[256] = "";
+    if (hr_load_label(s->plugin, s->label, &p, err, sizeof(err)) != 0) {
+        fprintf(stderr, "hururack: %s\n", err);
+        return 1;
+    }
+    const int ci = find_ctrl(&p, ctrl_arg);
+    if (ci < 0) {
+        fprintf(stderr, "hururack: slot %d (%s) has no control '%s'\n", n,
+                p.label, ctrl_arg);
+        return 1;
+    }
+    float v;
+    if (parse_value_arg(val_arg, &v) != 0) {
+        fprintf(stderr, "hururack: invalid value '%s' for control '%s'\n",
+                val_arg, ctrl_arg);
+        return 1;
+    }
+    const int fs = hr_rack_fs(r);
+    float lo, hi, def;
+    hr_ctrl_bounds(&p.ctrl[ci], fs, &lo, &hi, &def);
+    if ((p.ctrl[ci].hint & LADSPA_HINT_BOUNDED_BELOW) && v < lo) v = lo;
+    if ((p.ctrl[ci].hint & LADSPA_HINT_BOUNDED_ABOVE) && v > hi) v = hi;
+    printf("value=%.9g\n", (double)v);
+    printf("int=%d\n", hr_ctrl_is_integer(&p.ctrl[ci]) ? 1 : 0);
+    printf("name=%s\n", p.ctrl[ci].name);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) { usage(stderr); return 2; }
@@ -354,6 +530,13 @@ int main(int argc, char **argv)
         if (hr_emit_clock_conf(stdout, &r) != 0) return 1; /* auto/auto: nothing to write */
         return 0;
     }
+    if (!strcmp(cmd, "--transport")) { print_transport(&r); return 0; }
+    if (!strcmp(cmd, "--set-transport")) return cmd_set_transport(&r, argc - 2, argv + 2);
+    if (!strcmp(cmd, "--disable-transport")) {
+        char path[512];
+        if (glue_clock_default_path(path, sizeof(path)) == 0) glue_clock_disable(path);
+        return 0;
+    }
     if (!strcmp(cmd, "--describe")) {
         int n;
         if (argc < 3 || parse_slot_arg(argv[2], &n) != 0) {
@@ -361,6 +544,14 @@ int main(int argc, char **argv)
             return 2;
         }
         return cmd_describe(&r, n);
+    }
+    if (!strcmp(cmd, "--resolve-control")) {
+        int n;
+        if (argc != 5 || parse_slot_arg(argv[2], &n) != 0) {
+            fprintf(stderr, "hururack: --resolve-control needs SLOT CONTROL VALUE\n");
+            return 2;
+        }
+        return cmd_resolve_control(&r, n, argv[3], argv[4]);
     }
     if (!strcmp(cmd, "--emit-conf")) {
         const char *target = NULL, *input = NULL;

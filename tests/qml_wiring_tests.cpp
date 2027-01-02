@@ -33,6 +33,8 @@ private slots:
     void clockPickersPresent();
     void pickerOptionsReadable();
     void slotBypassButtonToggles();
+    void transportControlsWired();
+    void responsiveTiersAndHelp();
 };
 
 void QmlWiringTests::initTestCase()
@@ -60,6 +62,7 @@ void QmlWiringTests::rackControlsPresent()
     qputenv("XDG_CONFIG_HOME", (tmp.path() + "/config").toUtf8());
     qputenv("XDG_RUNTIME_DIR", tmp.path().toUtf8());
     qputenv("HURURACK_RACK", (tmp.path() + "/config/hururack/rack.conf").toUtf8());
+    qputenv("HURURACK_CLOCK", (tmp.path() + "/hururack-clock.shared").toUtf8());
 
     RackModel rack;
     rack.demoSeed();
@@ -69,7 +72,7 @@ void QmlWiringTests::rackControlsPresent()
     QVERIFY2(window, "Main.qml failed to load");
 
     QQuickItem *root = window->contentItem();
-    for (const char *name : {"addPicker", "addButton", "slotList", "chainButton", "bypassButton", "inputPicker", "outputPicker", "devicesRefresh", "applyButton"})
+    for (const char *name : {"addPicker", "addButton", "slotList", "chainButton", "bypassButton", "inputPicker", "outputPicker", "devicesRefresh", "applyButton", "playButton", "tempoDown", "tempoUp", "tempoText", "swingDown", "swingUp", "swingText", "helpOverlay"})
         QVERIFY2(findByName(root, QString::fromLatin1(name)), name);
     // Bypass is a highlighted button on each slot card (bypass_0/1/2),
     // never a 0..1 slider: the demo's own slots (hurusat, flexeq) have no
@@ -259,6 +262,106 @@ void QmlWiringTests::pickerOptionsReadable()
     QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center.toPoint());
     QTest::qWait(200);
     QCOMPARE(add->property("currentIndex").toInt(), 1);
+}
+
+void QmlWiringTests::transportControlsWired()
+{
+    QTemporaryDir tmp;
+    qputenv("XDG_CONFIG_HOME", (tmp.path() + "/config").toUtf8());
+    qputenv("XDG_RUNTIME_DIR", tmp.path().toUtf8());
+    qputenv("HURURACK_RACK", (tmp.path() + "/config/hururack/rack.conf").toUtf8());
+    qputenv("HURURACK_CLOCK", (tmp.path() + "/hururack-clock.shared").toUtf8());
+
+    RackModel rack;
+    rack.demoSeed(); // 124 BPM, playing
+    Theme theme(QStringLiteral("/nonexistent"));
+    QQmlApplicationEngine engine;
+    QQuickWindow *window = loadWindow(rack, theme, engine);
+    QVERIFY2(window, "Main.qml failed to load");
+    QQuickItem *root = window->contentItem();
+
+    auto click = [&](const QString &name) {
+        QQuickItem *it = findByName(root, name);
+        QVERIFY2(it, qPrintable(name));
+        const QPointF c = it->mapToScene(QPointF(it->width() / 2, it->height() / 2));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, c.toPoint());
+        QTest::qWait(80);
+    };
+
+    QCOMPARE(rack.tempo(), 124.0);
+    QCOMPARE(rack.swing(), 0.0);
+    QVERIFY(rack.playing());
+    click(QStringLiteral("tempoUp"));
+    QCOMPARE(rack.tempo(), 125.0);
+    QCOMPARE(findByName(root, QStringLiteral("tempoText"))->property("text").toString(),
+             QStringLiteral("125 BPM"));
+    click(QStringLiteral("tempoDown"));
+    QCOMPARE(rack.tempo(), 124.0);
+    click(QStringLiteral("swingUp"));
+    QCOMPARE(rack.swing(), 0.05);
+    QCOMPARE(findByName(root, QStringLiteral("swingText"))->property("text").toString(),
+             QStringLiteral("swing 5%"));
+    click(QStringLiteral("swingDown"));
+    QCOMPARE(rack.swing(), 0.0);
+    click(QStringLiteral("playButton"));
+    QVERIFY(!rack.playing());
+    click(QStringLiteral("playButton"));
+    QVERIFY(rack.playing());
+}
+
+void QmlWiringTests::responsiveTiersAndHelp()
+{
+    QTemporaryDir tmp;
+    qputenv("XDG_CONFIG_HOME", (tmp.path() + "/config").toUtf8());
+    qputenv("XDG_RUNTIME_DIR", tmp.path().toUtf8());
+    qputenv("HURURACK_RACK", (tmp.path() + "/config/hururack/rack.conf").toUtf8());
+    qputenv("HURURACK_CLOCK", (tmp.path() + "/hururack-clock.shared").toUtf8());
+
+    RackModel rack;
+    rack.demoSeed();
+    Theme theme(QStringLiteral("/nonexistent"));
+    QQmlApplicationEngine engine;
+    QQuickWindow *window = loadWindow(rack, theme, engine);
+    QVERIFY2(window, "Main.qml failed to load");
+    QQuickItem *root = window->contentItem();
+
+    QQuickItem *addBar = findByName(root, QStringLiteral("addBar"));
+    QQuickItem *slotList = findByName(root, QStringLiteral("slotList"));
+    QQuickItem *swing = findByName(root, QStringLiteral("swingText"));
+    QQuickItem *help = findByName(root, QStringLiteral("helpOverlay"));
+    QVERIFY(addBar && slotList && swing && help);
+    QVERIFY(!help->property("visible").toBool());
+
+    window->resize(1060, 700);
+    QTest::qWait(120);
+    QCOMPARE(window->property("tier").toString(), QStringLiteral("full"));
+    QVERIFY(addBar->property("visible").toBool());
+    QVERIFY(slotList->property("visible").toBool());
+    QVERIFY(swing->property("visible").toBool());
+
+    // Slim top bar: short wide tile hides the add bar/slots and device row.
+    window->resize(700, 200);
+    QTest::qWait(120);
+    QCOMPARE(window->property("tier").toString(), QStringLiteral("bar"));
+    QVERIFY(!addBar->property("visible").toBool());
+    QVERIFY(!slotList->property("visible").toBool());
+    QVERIFY(!swing->property("visible").toBool());
+
+    // Narrow tile: keeps slots/add bar, drops pitch-critical extras.
+    window->resize(520, 600);
+    QTest::qWait(120);
+    QCOMPARE(window->property("tier").toString(), QStringLiteral("micro"));
+    QVERIFY(addBar->property("visible").toBool());
+    QVERIFY(slotList->property("visible").toBool());
+    QVERIFY(!swing->property("visible").toBool());
+
+    // Shortcut overlay toggles from the ? shortcut (and Escape closes it).
+    QTest::keyClick(window, Qt::Key_Question);
+    QTest::qWait(80);
+    QVERIFY2(help->property("visible").toBool(), "? did not show the shortcuts overlay");
+    QTest::keyClick(window, Qt::Key_Escape);
+    QTest::qWait(80);
+    QVERIFY(!help->property("visible").toBool());
 }
 
 void QmlWiringTests::slotBypassButtonToggles()

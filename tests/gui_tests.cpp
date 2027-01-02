@@ -10,6 +10,7 @@
 #include <QTemporaryDir>
 #include <cstring>
 
+#include "glue_clock.h"
 #include "rackmodel.h"
 
 class GuiTests : public QObject
@@ -30,9 +31,17 @@ private slots:
     void demoDoesNotWriteState();
     void chainToggleDryRun();
     void slotBypassLive();
+    void genericControlLive();
+    void undoRedo();
     void clockProfile();
+    void transportControls();
     void statusTimeoutKeepsChainState();
     void ctlTimeoutReportsAndClearsBusy();
+    void ownTransportEditKeepsHistory();
+    void liveControlSkipsBusyChain();
+    void liveQueuesDistinctControls();
+    void liveHelperFoundLater();
+    void demoTransportSurvivesUndo();
 
 private:
     QTemporaryDir *m_tmp = nullptr;
@@ -44,6 +53,7 @@ void GuiTests::init()
     qputenv("XDG_CONFIG_HOME", (m_tmp->path() + "/config").toUtf8());
     qputenv("XDG_RUNTIME_DIR", m_tmp->path().toUtf8());
     qputenv("HURURACK_RACK", (m_tmp->path() + "/config/hururack/rack.conf").toUtf8());
+    qputenv("HURURACK_CLOCK", (m_tmp->path() + "/hururack-clock.shared").toUtf8());
     qunsetenv("HURUSAT_SHARED");
     qunsetenv("FLEXEQ_SHARED");
     qunsetenv("AUTODRUMS_SHARED");
@@ -89,6 +99,28 @@ static QByteArray readStateFile()
     const QByteArray data = f.readAll();
     f.close();
     return data;
+}
+
+// Text of any file (call logs); empty when it does not exist.
+static QString readTextFile(const QString &path)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    return QString::fromLocal8Bit(f.readAll());
+}
+
+// Executable shell stub at path with the given body.
+static bool writeStub(const QString &path, const QByteArray &body)
+{
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+    const QByteArray full = "#!/bin/sh\n" + body;
+    const bool ok = f.write(full) == full.size();
+    f.close();
+    return ok
+           && f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner
+                               | QFileDevice::ExeOwner);
 }
 
 static bool slotControlIs(const RackModel &rack, int slot, int ctrlIndex, double expected)
@@ -157,6 +189,8 @@ static QString writeFakeCtl(const QString &binDir, const QString &logPath, bool 
             "  use) rm -f \"$(dirname \"$conf\")/bypassed.marker\"; echo \"default sink -> rack\" ;;\n"
             "  reload) echo \"rewrote chain\" ;;\n"
             "  rate|buffer) echo \"$1=$2\" ;;\n"
+            "  tempo|swing) echo \"$1 -> $2\" ;;\n"
+            "  play|stop) echo \"transport $1\" ;;\n"
             "  bypass-slot) "
             + (failBypass
                    ? "echo \"pwset: simulated live failure\" >&2; exit 1 ;;\n"
@@ -603,6 +637,173 @@ void GuiTests::slotBypassLive()
                             .arg(QString::fromLocal8Bit(readStateFile()))));
 }
 
+void GuiTests::genericControlLive()
+{
+    // Generic controls on a live chain go through pwset next to hururack-ctl:
+    // coalesced while sliding, no dirty/apply on success, fallback to apply
+    // (stored value + dirty) if the live send fails.
+    const QByteArray oldPath = qgetenv("PATH");
+    const QString bin = m_tmp->path() + "/bin-live";
+    const QString ctlLog = m_tmp->path() + "/ctl-live.log";
+    const QString pwLog = m_tmp->path() + "/pwset-live.log";
+    QVERIFY(!writeFakeCtl(bin, ctlLog, false).isEmpty());
+    auto writePwset = [&](bool fail) {
+        QFile f(bin + "/pwset");
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(QByteArray("#!/bin/sh\n"
+                           "echo \"$*\" >> \"") + pwLog.toUtf8() + "\"\n" +
+                (fail ? "echo \"pwset: simulated failure\" >&2; exit 1\n" : "exit 0\n"));
+        f.close();
+        QVERIFY(f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner
+                                 | QFileDevice::ExeOwner));
+    };
+    writePwset(false);
+    PathGuard pathGuard((bin + ":" + QString::fromLocal8Bit(oldPath)).toUtf8());
+
+    RackModel rack;
+    const QVariantMap amp = findAvail(rack.available(), QStringLiteral("amp_stereo"));
+    QVERIFY(!amp.isEmpty());
+    rack.addPlugin(amp.value("label").toString(), amp.value("plugin").toString());
+    rack.toggleChain();
+    QTRY_VERIFY_WITH_TIMEOUT(rack.chainOn() && !rack.chainBusy(), 3000);
+    QVERIFY(!rack.dirty());
+
+    auto pwLogContains = [&](const QString &needle) {
+        QFile f(pwLog);
+        if (!f.open(QIODevice::ReadOnly)) return false;
+        return QString::fromLocal8Bit(f.readAll()).contains(needle);
+    };
+
+    rack.setControl(0, 0, 0.5);
+    QTRY_VERIFY_WITH_TIMEOUT(rack.status().contains(QStringLiteral("applied live")), 3000);
+    QVERIFY2(pwLogContains(QStringLiteral("rack.sink s0:Gain 0.5")),
+             "pwset was not called with rack.sink s0:Gain 0.5");
+    QVERIFY(!rack.dirty());
+
+    // Rapid slider updates coalesce to the latest value; float 1 sends 1.0.
+    rack.setControl(0, 0, 0.2);
+    rack.setControl(0, 0, 0.3);
+    rack.setControl(0, 0, 0.4);
+    QTRY_VERIFY_WITH_TIMEOUT(pwLogContains(QStringLiteral("s0:Gain 0.4")), 3000);
+    rack.setControl(0, 0, 1.0);
+    QTRY_VERIFY_WITH_TIMEOUT(pwLogContains(QStringLiteral("s0:Gain 1.0")), 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(!rack.chainBusy(), 1000);
+    QVERIFY(!rack.dirty());
+
+    // Failing live send: value already stored, dirty marks the apply path.
+    QTRY_VERIFY_WITH_TIMEOUT(rack.status().contains(QStringLiteral("applied live")), 3000);
+    writePwset(true);
+    rack.setControl(0, 0, 0.25);
+    QTRY_VERIFY_WITH_TIMEOUT(rack.dirty() && rack.status().contains(QStringLiteral("apply (restart)")),
+                             3000);
+    QTRY_VERIFY_WITH_TIMEOUT(readStateFile().contains("control = 0 0.25"), 3000);
+    QVERIFY2(rack.status().contains(QStringLiteral("simulated failure")), qPrintable(rack.status()));
+}
+
+void GuiTests::undoRedo()
+{
+    RackModel rack;
+    const QVariantMap amp = findAvail(rack.available(), QStringLiteral("amp_stereo"));
+    const QVariantMap hs = findAvail(rack.available(), QStringLiteral("hurusat_sat"));
+    QVERIFY(!amp.isEmpty());
+    QVERIFY(!hs.isEmpty());
+    QVERIFY(!rack.canUndo());
+    QVERIFY(!rack.canRedo());
+
+    // add -> undo -> redo
+    rack.addPlugin(amp.value("label").toString(), amp.value("plugin").toString());
+    QCOMPARE(rack.slotCount(), 1);
+    QVERIFY(rack.canUndo());
+    rack.undo();
+    QCOMPARE(rack.slotCount(), 0);
+    QVERIFY(!rack.canUndo());
+    QVERIFY(rack.canRedo());
+    rack.redo();
+    QCOMPARE(rack.slotCount(), 1);
+    QVERIFY(rack.canUndo());
+    QVERIFY(!rack.canRedo());
+
+    // control edit round-trips through the state file
+    auto controlValue = [&](int slot, int idx) {
+        const QVariantList ctrls = rack.slotList().value(slot).toMap()
+                                       .value("controls").toList();
+        for (const QVariant &v : ctrls) {
+            const QVariantMap cm = v.toMap();
+            if (cm.value("index").toInt() == idx) return cm.value("value").toDouble();
+        }
+        return -999.0;
+    };
+    const double initial = controlValue(0, 0);
+    rack.setControl(0, 0, 0.5);
+    QVERIFY(qAbs(controlValue(0, 0) - 0.5) < 1e-6);
+    QVERIFY(readStateFile().contains("control = 0 0.5"));
+    rack.undo();
+    QVERIFY(qAbs(controlValue(0, 0) - initial) < 1e-6);
+    QVERIFY(!readStateFile().contains("control = 0 0.5"));
+    rack.redo();
+    QVERIFY(qAbs(controlValue(0, 0) - 0.5) < 1e-6);
+
+    // a slider drag (beginGesture/endGesture) coalesces into one undo step
+    rack.beginGesture();
+    rack.setControl(0, 0, 0.2);
+    rack.setControl(0, 0, 0.3);
+    rack.setControl(0, 0, 0.4);
+    rack.endGesture();
+    QVERIFY(qAbs(controlValue(0, 0) - 0.4) < 1e-6);
+    rack.undo();
+    QVERIFY(qAbs(controlValue(0, 0) - 0.5) < 1e-6);
+    rack.redo();
+    QVERIFY(qAbs(controlValue(0, 0) - 0.4) < 1e-6);
+
+    // reorder + remove undo/redo
+    rack.addPlugin(hs.value("label").toString(), hs.value("plugin").toString());
+    QCOMPARE(rack.slotCount(), 2);
+    rack.moveSlot(1, -1);
+    QCOMPARE(rack.slotList()[0].toMap().value("label").toString(), QStringLiteral("hurusat_sat"));
+    rack.undo();
+    QCOMPARE(rack.slotList()[0].toMap().value("label").toString(), QStringLiteral("amp_stereo"));
+    rack.redo();
+    QCOMPARE(rack.slotList()[0].toMap().value("label").toString(), QStringLiteral("hurusat_sat"));
+    rack.undo();
+    rack.removeSlot(0);
+    QCOMPARE(rack.slotCount(), 1);
+    rack.undo();
+    QCOMPARE(rack.slotCount(), 2);
+    QCOMPARE(rack.slotList()[0].toMap().value("label").toString(), QStringLiteral("amp_stereo"));
+    rack.redo();
+    QCOMPARE(rack.slotCount(), 1);
+
+    // demo undo works in memory without touching the state file
+    QFile::remove(qgetenv("HURURACK_RACK"));
+    RackModel demo;
+    demo.demoSeed();
+    QCOMPARE(demo.slotCount(), 3);
+    QVERIFY(!demo.canUndo());
+    demo.removeSlot(0);
+    QCOMPARE(demo.slotCount(), 2);
+    QVERIFY(demo.canUndo());
+    demo.undo();
+    QCOMPARE(demo.slotCount(), 3);
+    QVERIFY(demo.canRedo());
+    QVERIFY(!QFile::exists(qgetenv("HURURACK_RACK")));
+
+    // external edits clear history so undo cannot resurrect stale state
+    QVERIFY(writeStateFile("# external\ntempo = 111\n"));
+    RackModel ext;
+    const QVariantMap a2 = findAvail(ext.available(), QStringLiteral("amp_stereo"));
+    ext.addPlugin(a2.value("label").toString(), a2.value("plugin").toString());
+    QVERIFY(ext.canUndo());
+    {
+        QFile f(statePath());
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write("# edited outside\ntempo = 112\n");
+        f.close();
+    }
+    QTRY_VERIFY_WITH_TIMEOUT(ext.tempo() == 112.0, 3000);
+    QVERIFY(!ext.canUndo());
+    QVERIFY(!ext.canRedo());
+}
+
 void GuiTests::clockProfile()
 {
     // The window reads the stored profile on load (rack.conf itself) and
@@ -688,6 +889,97 @@ void GuiTests::clockProfile()
 // A hung status probe is killed by the timeout; the kill must not flip the
 // chain off (finished()/CrashExit keeps the last known state) and the stuck
 // process must be released so later ctl calls still work.
+void GuiTests::transportControls()
+{
+    // Master transport: tempo/swing come from rack.conf, edits go through
+    // hururack-ctl tempo|swing|play|stop (no restart), and playing mirrors
+    // the shared runtime clock file used by generator plugins.
+    const QByteArray oldPath = qgetenv("PATH");
+    const QString bin = m_tmp->path() + "/bin-transport";
+    const QString logPath = m_tmp->path() + "/transport.log";
+    QVERIFY(!writeFakeCtl(bin, logPath, false).isEmpty());
+    PathGuard pathGuard((bin + ":" + QString::fromLocal8Bit(oldPath)).toUtf8());
+
+    QVERIFY(QDir().mkpath(QFileInfo(statePath()).absolutePath()));
+    QVERIFY(writeStateFile("# hururack - ordered audio chain\n"
+                           "tempo = 132\n"
+                           "swing = 0.2\n"));
+    RackModel rack;
+    QCOMPARE(rack.tempo(), 132.0);
+    QCOMPARE(rack.swing(), 0.2);
+    QVERIFY(!rack.playing());
+
+    rack.setTempo(140);
+    QCOMPARE(rack.tempo(), 140.0);
+    QTRY_VERIFY_WITH_TIMEOUT(rack.status().contains(QStringLiteral("tempo -> 140")), 3000);
+    rack.setTempo(9999); // clamped to the preset range, hook not called with garbage
+    QCOMPARE(rack.tempo(), 300.0);
+    QTRY_VERIFY_WITH_TIMEOUT(rack.status().contains(QStringLiteral("tempo -> 300")), 3000);
+    rack.setTempo(140);
+    QTRY_VERIFY_WITH_TIMEOUT(rack.status().contains(QStringLiteral("tempo -> 140")), 3000);
+    rack.nudgeTempo(-5);
+    QCOMPARE(rack.tempo(), 135.0);
+    QTRY_VERIFY_WITH_TIMEOUT(rack.status().contains(QStringLiteral("tempo -> 135")), 3000);
+    rack.setSwing(0.25);
+    QCOMPARE(rack.swing(), 0.25);
+    QTRY_VERIFY_WITH_TIMEOUT(rack.status().contains(QStringLiteral("swing -> 0.25")), 3000);
+    rack.nudgeSwing(0.05);
+    QCOMPARE(rack.swing(), 0.3);
+    QTRY_VERIFY_WITH_TIMEOUT(rack.status().contains(QStringLiteral("swing -> 0.3")), 3000);
+
+    const QByteArray clockPath = qgetenv("HURURACK_CLOCK");
+    GlueClock c;
+    rack.toggleTransport();
+    QVERIFY(rack.playing());
+    QTRY_VERIFY_WITH_TIMEOUT(rack.status().contains(QStringLiteral("transport play")), 3000);
+    QVERIFY(glue_clock_apply(clockPath.constData(),
+                             GLUE_CLOCK_SET_BPM | GLUE_CLOCK_SET_SWING |
+                                 GLUE_CLOCK_SET_PLAYING,
+                             135.0, 0.3, 1, glue_clock_mono_ns(), &c) == 0);
+    QTRY_VERIFY_WITH_TIMEOUT(rack.playing(), 2000);
+    rack.toggleTransport();
+    QVERIFY(!rack.playing());
+    QTRY_VERIFY_WITH_TIMEOUT(rack.status().contains(QStringLiteral("transport stop")), 3000);
+    glue_clock_disable(clockPath.constData());
+    QTRY_VERIFY_WITH_TIMEOUT(!rack.playing(), 2000);
+
+    // External writer (hururack-ctl play) flips the window's play state.
+    QVERIFY(glue_clock_apply(clockPath.constData(),
+                             GLUE_CLOCK_SET_BPM | GLUE_CLOCK_SET_SWING |
+                                 GLUE_CLOCK_SET_PLAYING,
+                             135.0, 0.3, 1, glue_clock_mono_ns(), &c) == 0);
+    QTRY_VERIFY_WITH_TIMEOUT(rack.playing(), 2000);
+    QVERIFY(glue_clock_apply(clockPath.constData(), GLUE_CLOCK_SET_PLAYING,
+                             0.0, 0.0, 0, glue_clock_mono_ns(), &c) == 0);
+    QTRY_VERIFY_WITH_TIMEOUT(!rack.playing(), 2000);
+    glue_clock_disable(clockPath.constData());
+
+    QFile log(logPath);
+    QVERIFY(log.open(QIODevice::ReadOnly));
+    const QString calls = QString::fromLocal8Bit(log.readAll());
+    log.close();
+    QVERIFY2(calls.contains(QStringLiteral("tempo 140")), qPrintable(calls));
+    QVERIFY2(calls.contains(QStringLiteral("swing 0.25")), qPrintable(calls));
+    QVERIFY2(calls.contains(QStringLiteral("play")), qPrintable(calls));
+    QVERIFY2(calls.contains(QStringLiteral("stop")), qPrintable(calls));
+    QVERIFY2(!calls.contains(QStringLiteral("reload")),
+             "transport changes must not restart the PipeWire chain");
+
+    // Demo mode edits memory only and toggles locally (no ctl).
+    RackModel demo;
+    demo.demoSeed();
+    QCOMPARE(demo.tempo(), 124.0);
+    QVERIFY(demo.playing());
+    demo.nudgeTempo(2);
+    QCOMPARE(demo.tempo(), 126.0);
+    demo.nudgeSwing(0.05);
+    QCOMPARE(demo.swing(), 0.05);
+    demo.toggleTransport();
+    QVERIFY(!demo.playing());
+    demo.setTempo(10); // clamped
+    QCOMPARE(demo.tempo(), 20.0);
+}
+
 void GuiTests::statusTimeoutKeepsChainState()
 {
     const QString bin = m_tmp->path() + "/bin-status-timeout";
@@ -796,6 +1088,217 @@ void GuiTests::ctlTimeoutReportsAndClearsBusy()
     QTRY_VERIFY_WITH_TIMEOUT(rack.bypassed() && !rack.chainBusy(), 3000);
     QTest::qWait(300);
     QCOMPARE(reloadCount(), 1);
+}
+
+// A tempo (or clock) change the window itself makes also rewrites rack.conf
+// through the ctl. That is not an external edit and must not clear the undo
+// history; before the fix Ctrl+Z died right after a tempo nudge. A genuine
+// external edit (hand edit, speechfit-gui's `hururack set`) still clears it.
+void GuiTests::ownTransportEditKeepsHistory()
+{
+    const QByteArray oldPath = qgetenv("PATH");
+    QString ampPlugin;
+    {
+        RackModel probe;
+        for (const QVariant &v : probe.available()) {
+            const QVariantMap m = v.toMap();
+            if (m.value("label").toString() == QStringLiteral("amp_stereo"))
+                ampPlugin = m.value("plugin").toString();
+        }
+    }
+    QVERIFY(!ampPlugin.isEmpty());
+
+    const QString bin = m_tmp->path() + "/bin-tp";
+    const QString logPath = m_tmp->path() + "/tp.log";
+    const QString afterPath = m_tmp->path() + "/after.conf";
+    // tempo rewrites the whole state file, exactly like hururack-ctl's path
+    QVERIFY(writeStub(bin + "/hururack-ctl",
+                      "echo \"$*\" >> \"" + logPath.toUtf8() + "\"\n"
+                      "case \"$1\" in\n"
+                      "  status) echo chain_on=0; echo bypassed=0; echo input=system ;;\n"
+                      "  tempo) cp \"" + afterPath.toUtf8() + "\" \"$HURURACK_RACK\"; echo \"tempo -> $2\" ;;\n"
+                      "  rate) sed -i '/^rate = /d' \"$HURURACK_RACK\"; printf 'rate = %s\\n' \"$2\" >> \"$HURURACK_RACK\"; echo \"rate -> $2\" ;;\n"
+                      "  *) echo \"stub $1\" ;;\n"
+                      "esac\n"));
+    PathGuard pathGuard((bin + ":" + QString::fromLocal8Bit(oldPath)).toUtf8());
+
+    const QByteArray seed = "# hururack - ordered audio chain\n"
+                            "slot = amp_stereo \"" + ampPlugin.toUtf8() + "\"\n"
+                            "control = 0 1\n"
+                            "tempo = 120\n"
+                            "swing = 0\n";
+    QVERIFY(writeStateFile(seed));
+
+    RackModel rack;
+    QCOMPARE(rack.tempo(), 120.0);
+    rack.setControl(0, 0, 0.35);
+    QVERIFY(rack.canUndo());
+    QVERIFY(!rack.canRedo());
+
+    // Faithful to hururack-ctl: load the state file, change the tempo, write the
+    // whole thing back (the saved control value included).
+    QByteArray after = readStateFile();
+    QVERIFY(after.contains("tempo = 120"));
+    after.replace("tempo = 120", "tempo = 140");
+    {
+        QFile f(afterPath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QVERIFY(f.write(after) == after.size());
+    }
+
+    rack.setTempo(140);
+    QTRY_VERIFY_WITH_TIMEOUT(rack.status().contains(QStringLiteral("tempo -> 140")), 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(qAbs(rack.tempo() - 140.0) < 1e-9, 3000);
+    QVERIFY2(rack.canUndo(), "the window's own tempo change cleared the undo history");
+    rack.undo();
+    QVERIFY2(slotControlIs(rack, 0, 0, 1.0), "undo after a tempo change did not restore the control");
+
+    // A genuine external edit (a tempo the model does not hold) still clears it.
+    rack.setControl(0, 0, 0.75);
+    QVERIFY(rack.canUndo());
+    QByteArray external = seed;
+    external.replace("tempo = 120", "tempo = 128");
+    QVERIFY(writeStateFile(external));
+    QTRY_VERIFY_WITH_TIMEOUT(!rack.canUndo() && !rack.canRedo(), 3000);
+
+    // The same rule covers the graph clock: `hururack-ctl rate` rewrites
+    // rack.conf too and must not cost the history either.
+    rack.setControl(0, 0, 0.4);
+    QVERIFY(rack.canUndo());
+    rack.setClockRate(44100);
+    QTRY_VERIFY_WITH_TIMEOUT(rack.clockRate() == 44100, 3000);
+    QVERIFY2(rack.canUndo(), "the window's own clock-rate change cleared the undo history");
+}
+
+// The generic-control live path must not fire pwset while a restart is in
+// flight: the node is being rebuilt from rack.conf (the per-slot Bypass path
+// skips the send for exactly that reason).
+void GuiTests::liveControlSkipsBusyChain()
+{
+    const QByteArray oldPath = qgetenv("PATH");
+    const QString realBin = m_tmp->path() + "/bin-real";
+    const QString realLog = m_tmp->path() + "/real.log";
+    QVERIFY(!writeFakeCtl(realBin, realLog, false).isEmpty());
+    const QString bin = m_tmp->path() + "/bin-busy";
+    const QString pwLog = m_tmp->path() + "/pwset-busy.log";
+    QVERIFY(writeStub(bin + "/hururack-ctl",
+                      "[ \"$1\" = reload ] && sleep 2\n"
+                      "exec \"" + realBin.toUtf8() + "/hururack-ctl\" \"$@\"\n"));
+    QVERIFY(writeStub(bin + "/pwset",
+                      "echo \"$*\" >> \"" + pwLog.toUtf8() + "\"\nexit 0\n"));
+    PathGuard pathGuard((bin + ":" + QString::fromLocal8Bit(oldPath)).toUtf8());
+
+    RackModel rack;
+    const QVariantMap amp = findAvail(rack.available(), QStringLiteral("amp_stereo"));
+    QVERIFY(!amp.isEmpty());
+    rack.addPlugin(amp.value("label").toString(), amp.value("plugin").toString());
+    rack.toggleChain();
+    QTRY_VERIFY_WITH_TIMEOUT(rack.chainOn() && !rack.chainBusy(), 3000);
+    QVERIFY(!rack.dirty());
+
+    rack.apply(); // the stub's reload sleeps 2 s
+    QTRY_VERIFY_WITH_TIMEOUT(rack.chainBusy(), 2000);
+    rack.setControl(0, 0, 0.25);
+    rack.setControl(0, 0, 0.35);
+    QTest::qWait(400);
+    QVERIFY2(readTextFile(pwLog).isEmpty(),
+             "pwset must not run while a restart is in flight");
+    QVERIFY(rack.dirty());
+    QVERIFY2(rack.status().contains(QStringLiteral("restart is in flight")),
+             qPrintable(rack.status()));
+    QTRY_VERIFY_WITH_TIMEOUT(!rack.chainBusy(), 8000);
+    QVERIFY2(readTextFile(pwLog).isEmpty(),
+             "the restart itself carries the stored value — no live resend");
+
+    // Not off for good: the next edit after the restart goes live again.
+    rack.setControl(0, 0, 0.45);
+    QTRY_VERIFY_WITH_TIMEOUT(readTextFile(pwLog).contains(QStringLiteral("s0:Gain 0.45")), 3000);
+}
+
+// A second control's value queued behind an in-flight send must not be dropped:
+// the queue holds one entry per control, not one overall.
+void GuiTests::liveQueuesDistinctControls()
+{
+    const QByteArray oldPath = qgetenv("PATH");
+    const QString bin = m_tmp->path() + "/bin-queue";
+    const QString ctlLog = m_tmp->path() + "/ctl-queue.log";
+    const QString pwLog = m_tmp->path() + "/pwset-queue.log";
+    QVERIFY(!writeFakeCtl(bin, ctlLog, false).isEmpty());
+    QVERIFY(writeStub(bin + "/pwset",
+                      "sleep 0.4\necho \"$*\" >> \"" + pwLog.toUtf8() + "\"\nexit 0\n"));
+    PathGuard pathGuard((bin + ":" + QString::fromLocal8Bit(oldPath)).toUtf8());
+
+    RackModel rack;
+    const QVariantMap amp = findAvail(rack.available(), QStringLiteral("amp_stereo"));
+    QVERIFY(!amp.isEmpty());
+    rack.addPlugin(amp.value("label").toString(), amp.value("plugin").toString());
+    rack.addPlugin(amp.value("label").toString(), amp.value("plugin").toString());
+    rack.toggleChain();
+    QTRY_VERIFY_WITH_TIMEOUT(rack.chainOn() && !rack.chainBusy(), 3000);
+    QCOMPARE(rack.slotCount(), 2);
+
+    // 0.5 is in flight; 0.55 is the same control's newest value and has to
+    // wait behind it; 0.7 is a different control and must not evict 0.55 (the
+    // single-slot coalescing that used to sit here dropped exactly that pair).
+    rack.setControl(0, 0, 0.5);
+    QTest::qWait(50);
+    rack.setControl(0, 0, 0.55);
+    QTest::qWait(50);
+    rack.setControl(1, 0, 0.7);
+    QTRY_VERIFY_WITH_TIMEOUT(readTextFile(pwLog).contains(QStringLiteral("s1:Gain 0.7")), 8000);
+    const QString log = readTextFile(pwLog);
+    QVERIFY2(log.contains(QStringLiteral("s0:Gain 0.5")), qPrintable(log));
+    QVERIFY2(log.contains(QStringLiteral("s0:Gain 0.55")),
+             qPrintable(QStringLiteral("the queued value for control 0 was dropped: %1").arg(log)));
+    QVERIFY2(log.indexOf(QStringLiteral("s0:Gain 0.55"))
+                 < log.indexOf(QStringLiteral("s1:Gain 0.7")),
+             qPrintable(log));
+}
+
+// pwset installed after the window started must switch the live path on by
+// itself; the lookup used to cache its first miss for the process lifetime.
+void GuiTests::liveHelperFoundLater()
+{
+    const QByteArray oldPath = qgetenv("PATH");
+    const QString bin = m_tmp->path() + "/bin-late";
+    const QString ctlLog = m_tmp->path() + "/ctl-late.log";
+    const QString pwLog = m_tmp->path() + "/pwset-late.log";
+    QVERIFY(!writeFakeCtl(bin, ctlLog, false).isEmpty()); // ctl present, pwset absent
+    PathGuard pathGuard((bin + ":" + QString::fromLocal8Bit(oldPath)).toUtf8());
+
+    RackModel rack;
+    const QVariantMap amp = findAvail(rack.available(), QStringLiteral("amp_stereo"));
+    QVERIFY(!amp.isEmpty());
+    rack.addPlugin(amp.value("label").toString(), amp.value("plugin").toString());
+    rack.toggleChain();
+    QTRY_VERIFY_WITH_TIMEOUT(rack.chainOn() && !rack.chainBusy(), 3000);
+
+    rack.setControl(0, 0, 0.2);
+    QVERIFY(rack.dirty());
+    QVERIFY2(rack.status().contains(QStringLiteral("apply to restart")), qPrintable(rack.status()));
+    QVERIFY(readTextFile(pwLog).isEmpty());
+
+    QVERIFY(writeStub(bin + "/pwset",
+                      "echo \"$*\" >> \"" + pwLog.toUtf8() + "\"\nexit 0\n"));
+    QTest::qWait(2100); // past the 2 s re-resolve window
+    rack.setControl(0, 0, 0.6);
+    QTRY_VERIFY_WITH_TIMEOUT(readTextFile(pwLog).contains(QStringLiteral("s0:Gain 0.6")), 4000);
+}
+
+// The demo rack's transport lives in the undo snapshot too: an undo must not
+// reset the header to 0 BPM (demoSeed used to set only the display members).
+void GuiTests::demoTransportSurvivesUndo()
+{
+    RackModel rack;
+    rack.demoSeed();
+    QCOMPARE(rack.tempo(), 124.0);
+    QCOMPARE(rack.swing(), 0.0);
+    rack.setControl(2, 0, 0.5); // demo slot 2 = amp_stereo Gain
+    QVERIFY(rack.canUndo());
+    rack.undo();
+    QCOMPARE(rack.tempo(), 124.0);
+    QCOMPARE(rack.swing(), 0.0);
+    QVERIFY(slotControlIs(rack, 2, 0, 1.0));
 }
 
 QTEST_MAIN(GuiTests)

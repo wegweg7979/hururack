@@ -20,6 +20,7 @@ add_library(hururack_gui_core STATIC
   src/hururack_scan.c
   src/hururack_state.c
   src/hururack_emit.c
+  src/glue_clock.c
   src/gui/rackmodel.cpp src/gui/rackmodel.h
   src/gui/theme.cpp src/gui/theme.h)
 target_include_directories(hururack_gui_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/gui ${CMAKE_CURRENT_SOURCE_DIR}/src)
