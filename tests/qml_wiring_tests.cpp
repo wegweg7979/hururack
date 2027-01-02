@@ -332,12 +332,29 @@ void QmlWiringTests::responsiveTiersAndHelp()
     QVERIFY(addBar && slotList && swing && help);
     QVERIFY(!help->property("visible").toBool());
 
+    // Geometry, not just visibility: a Text's implicit width is part of its
+    // RowLayout's minimum, so the footer used to hold 1006 px whatever the
+    // window did and clipped controls (the buffer picker was cut off at the
+    // 900x480 default minimum). Every tier must stay inside the window.
+    auto footerFits = [&]() {
+        QQuickItem *footer = findByName(root, QStringLiteral("footer"));
+        if (!footer) return false;
+        QQuickItem *col = footer->childItems().value(0);
+        if (!col) return false;
+        for (QQuickItem *row : col->childItems()) {
+            if (!row->isVisible()) continue;
+            if (row->width() > window->width() - 24.0 + 1.0) return false;
+        }
+        return true;
+    };
+
     window->resize(1060, 700);
     QTest::qWait(120);
     QCOMPARE(window->property("tier").toString(), QStringLiteral("full"));
     QVERIFY(addBar->property("visible").toBool());
     QVERIFY(slotList->property("visible").toBool());
     QVERIFY(swing->property("visible").toBool());
+    QVERIFY2(footerFits(), "footer overflows at 1060x700 (full)");
 
     // Slim top bar: short wide tile hides the add bar/slots and device row.
     window->resize(700, 200);
@@ -346,6 +363,14 @@ void QmlWiringTests::responsiveTiersAndHelp()
     QVERIFY(!addBar->property("visible").toBool());
     QVERIFY(!slotList->property("visible").toBool());
     QVERIFY(!swing->property("visible").toBool());
+    QVERIFY2(footerFits(), "footer overflows at 700x200 (bar)");
+
+    // The default minimum size: the largest tile that still shows every footer
+    // control (rate/buffer pickers included) has to fit.
+    window->resize(900, 480);
+    QTest::qWait(120);
+    QCOMPARE(window->property("tier").toString(), QStringLiteral("full"));
+    QVERIFY2(footerFits(), "footer overflows at 900x480 (full, the minimum size)");
 
     // Narrow tile: keeps slots/add bar, drops pitch-critical extras.
     window->resize(520, 600);
@@ -354,6 +379,15 @@ void QmlWiringTests::responsiveTiersAndHelp()
     QVERIFY(addBar->property("visible").toBool());
     QVERIFY(slotList->property("visible").toBool());
     QVERIFY(!swing->property("visible").toBool());
+    QVERIFY2(footerFits(), "footer overflows at 520x600 (micro)");
+
+    // The window's own minimum width, with the footer at its tightest.
+    window->resize(480, 600);
+    QTest::qWait(120);
+    QCOMPARE(window->property("tier").toString(), QStringLiteral("micro"));
+    QVERIFY2(footerFits(), "footer overflows at 480x600 (micro, minimum width)");
+    window->resize(520, 600);
+    QTest::qWait(120);
 
     // Shortcut overlay toggles from the ? shortcut (and Escape closes it).
     QTest::keyClick(window, Qt::Key_Question);

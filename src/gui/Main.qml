@@ -22,6 +22,19 @@ ApplicationWindow {
         if (width < 600) return "micro"
         return "compact"
     }
+    // Footer text budget. A Text's implicit width is part of its RowLayout's
+    // minimum width, so the two status texts are capped (proportional to the
+    // window, with a floor that keeps them readable in a micro tile) or the
+    // footer can never follow the window — it clipped from 900 px downwards,
+    // cutting the buffer picker off at the default minimum size.
+    readonly property int statusTextWidth:
+        Math.min(320, Math.max(100, Math.round(width * 0.20)))
+    readonly property int messageTextWidth:
+        Math.min(560, Math.max(110, Math.round(width * 0.25)))
+    // True bypass keeps its button below the full tier only while it is engaged
+    // (that button is the only way back out), and then the status line says so
+    // instead of the message — there is no room for both in a narrow tile.
+    readonly property bool bypassNeedsRoom: rack.bypassed && tier !== "full"
 
     function fmtVal(c) {
         if (c.isInt) return Math.round(c.value).toString()
@@ -550,7 +563,7 @@ ApplicationWindow {
                     ComboBox {
                         id: inputPicker
                         objectName: "inputPicker"
-                        Layout.preferredWidth: win.width < 760 ? 130 : 250
+                        Layout.preferredWidth: win.width < 760 ? 130 : (win.width < 1000 ? 180 : 250)
                         model: rack.inputLabels
                         delegate: PickerDelegate { control: inputPicker }
                         // The widget writes currentIndex itself on activation,
@@ -604,7 +617,7 @@ ApplicationWindow {
                     ComboBox {
                         id: outputPicker
                         objectName: "outputPicker"
-                        Layout.preferredWidth: win.width < 760 ? 130 : 250
+                        Layout.preferredWidth: win.width < 760 ? 130 : (win.width < 1000 ? 180 : 250)
                         model: rack.outputLabels
                         delegate: PickerDelegate { control: outputPicker }
                         Binding {
@@ -646,6 +659,10 @@ ApplicationWindow {
                     }
                     Rectangle {
                         objectName: "devicesRefresh"
+                        // Micro tiles drop the refresh control (a convenience —
+                        // widening the window or the 3 s poll re-lists devices);
+                        // it is what keeps the device row inside a 480 px tile.
+                        visible: win.tier === "full" || win.tier === "compact"
                         width: 74; height: 24; radius: 3
                         color: theme.lighterBackground
                         Text {
@@ -777,7 +794,11 @@ ApplicationWindow {
                 Rectangle {
                     id: chainButton
                     objectName: "chainButton"
-                    width: 96; height: 24; radius: 3
+                    // Micro tiles narrow the three footer buttons so the two
+                    // status texts still get room to read.
+                    Layout.preferredWidth: win.tier === "micro" ? 84 : 96
+                    Layout.preferredHeight: 24
+                    radius: 3
                     color: rack.chainOn ? theme.accent : theme.lighterBackground
                     opacity: rack.chainBusy ? 0.6 : 1
                     Text {
@@ -796,8 +817,13 @@ ApplicationWindow {
                 Rectangle {
                     id: bypassButton
                     objectName: "bypassButton"
-                    visible: rack.chainOn
-                    width: 104; height: 24; radius: 3
+                    // Micro tiles drop true bypass to make room for the status
+                    // texts. It stays visible while engaged: this button is the
+                    // only way back out (CLI equivalent: hururack-ctl use).
+                    visible: rack.chainOn && (win.tier === "full" || rack.bypassed)
+                    Layout.preferredWidth: win.tier === "full" ? 104 : 92
+                    Layout.preferredHeight: 24
+                    radius: 3
                     color: rack.bypassed ? theme.yellow : theme.lighterBackground
                     opacity: rack.chainBusy ? 0.6 : 1
                     Text {
@@ -816,7 +842,9 @@ ApplicationWindow {
                 Rectangle {
                     objectName: "applyButton"
                     visible: rack.dirty
-                    width: 118; height: 24; radius: 3
+                    Layout.preferredWidth: win.tier === "micro" ? 104 : 118
+                    Layout.preferredHeight: 24
+                    radius: 3
                     color: theme.yellow
                     Text {
                         anchors.centerIn: parent
@@ -832,6 +860,13 @@ ApplicationWindow {
                     }
                 }
                 Text {
+                    // Shrinkable: a Text's implicit width is part of the row's
+                    // minimum, so without a zero minimum and a proportional cap
+                    // the footer could never follow the window (measured 1006 px
+                    // — the buffer picker was clipped already at 900x480).
+                    Layout.minimumWidth: 0
+                    Layout.maximumWidth: win.statusTextWidth
+                    elide: Text.ElideRight
                     text: !rack.chainOn
                         ? "○ chain idle"
                         : (rack.bypassed
@@ -846,6 +881,7 @@ ApplicationWindow {
                 }
                 Item { Layout.fillWidth: true }
                 Text {
+                    Layout.minimumWidth: 0
                     text: rack.status !== ""
                         ? rack.status
                         : "add LADSPA plugins above · pick input/output above (changes restart the chain)"
@@ -853,7 +889,8 @@ ApplicationWindow {
                     font.family: theme.fontFamily
                     font.pixelSize: 11
                     color: theme.muted
-                    Layout.maximumWidth: win.width < 760 ? 200 : 520
+                    Layout.maximumWidth: win.messageTextWidth
+                    visible: !win.bypassNeedsRoom
                 }
                 }
             }

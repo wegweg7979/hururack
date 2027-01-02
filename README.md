@@ -293,9 +293,16 @@ Keys: `Space` play/stop transport, `[`/`]` tempo ±1, `{`/`}` tempo ±5,
   Undo/redo rewrites `rack.conf` immediately; on a live chain it marks dirty
   so `apply (restart)` brings the graph in line. External edits clear history.
 - **Responsive tiling**: the window adapts like omarchy-rack's tiles — `full`
-  (≥900×480), `compact`, `micro` (<600 wide, hides swing/tagline and narrows
-  pickers), and `bar` (short wide tile: slim transport deck, hides add bar,
-  slots and device row). `?` opens the keyboard shortcuts overlay (Esc closes).
+  (≥900×480), `compact`, `micro` (<600 wide: hides swing/tagline, narrows the
+  device pickers and the footer buttons, drops the device `refresh` control and
+  true bypass, and lets the two footer status texts elide), and `bar` (short
+  wide tile: slim transport deck, hides add bar, slots and device row). The
+  footer's status texts are capped in proportion to the window because a
+  `Text`'s implicit width is part of its row's minimum — without that the
+  footer could not follow the window at all (it clipped from 900 px down,
+  cutting the buffer picker off at the default minimum size). True bypass stays
+  visible below `full` while it is engaged, since that button is the only way
+  back out. `?` opens the keyboard shortcuts overlay (Esc closes).
 - **Footer**: `in:`/`out:` device pickers (lists from `hururack-ctl
   sources|sinks`, refresh button; selecting one runs `hururack-ctl
   input|output <name>`, which restarts the chain), `chain: on/off` button
